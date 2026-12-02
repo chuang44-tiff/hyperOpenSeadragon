@@ -138,7 +138,7 @@ python3 -m http.server 8000 --bind 127.0.0.1
 tailscale serve --bg 8000
 ```
 
-Collaborators on your tailnet then open the `https://<machine>.<tailnet>.ts.net/` address that `tailscale serve` prints, followed by the viewer HTML's file name. Stop sharing with `tailscale serve reset`.
+Collaborators on your tailnet then open the address `tailscale serve` prints followed by the viewer HTML's file name, for example `https://<machine>.<tailnet>.ts.net/zstackHyper.html`; share the machine with anyone outside your tailnet through Tailscale's node sharing. Keep the web server running and the machine awake while others view. `tailscale serve` needs MagicDNS and HTTPS certificates turned on once in the tailnet's admin console. Stop sharing with `tailscale serve reset`.
 
 ## Viewer Controls
 
