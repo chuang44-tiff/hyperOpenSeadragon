@@ -131,6 +131,15 @@ var defaultStainHE = {};         // optional H&E style, e.g. {k: 3, nucH: 0.6} (
 
 Open the viewer HTML in Chrome, Firefox, or Edge. To try the viewer before generating your own tiles, open `zstackHyper.html` as shipped: it loads the demo dataset in `demo_data/`. Viewing works straight from your local file system — no server required. The sole file:// exception is PICASSO's **Generate from current view**, which needs the page served over `http://` (from disk it reports "in-browser optimizer unavailable — serve over http://").
 
+**Sharing a dataset.** Copy the dataset folder (the viewer HTML, its `deepzoom_RGBA/` tiles and the `openseadragon/` folder) to any web server and send collaborators the link; they need only a browser. To share privately without a public server, use a [Tailscale](https://tailscale.com) tailnet. In the dataset folder, start a local web server in one terminal and share it with your tailnet from another:
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1
+tailscale serve --bg 8000
+```
+
+Collaborators on your tailnet then open the `https://<machine>.<tailnet>.ts.net/` address that `tailscale serve` prints, followed by the viewer HTML's file name. Stop sharing with `tailscale serve reset`.
+
 ## Viewer Controls
 
 | Control | What it does |
