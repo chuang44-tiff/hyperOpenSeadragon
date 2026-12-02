@@ -2,6 +2,11 @@
 
 All notable changes to hyperOpenSeadragon. Versions are tagged on GitHub.
 
+## Unreleased
+
+- JOSS paper: shortened to the 1750-word limit, and notes that a dataset can be hosted on a private network.
+- README: how to share a dataset privately over a Tailscale tailnet.
+
 ## v3.7.3 — 2026-11-09
 
 - The command-line tile generator stops with a clear error on a multi-page TIFF stack instead of silently keeping the first page; pyramidal TIFFs still load (#21).
