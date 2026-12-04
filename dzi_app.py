@@ -180,7 +180,7 @@ def load():
         _dataset_root = folder
         _osd_serve_dir = serve_dir
 
-    # Find viewer HTML files (contain zstackHyper or DATASET CONFIGURATION)
+    # Find viewer HTML files (first 10 KB contains DATASET CONFIGURATION or hyperblend-webgl)
     viewers = []
     for f in sorted(os.listdir(folder)):
         if not f.lower().endswith(".html"):
@@ -286,7 +286,7 @@ def scan():
             warnings.append(f"Could not read {images[0]} in {folder}: {e}")
             continue
 
-        # Detect TIFF stack: single file (or few files) with multiple pages
+        # Detect TIFF stack: exactly one image file, and it has multiple pages
         is_tiff_stack = (len(images) == 1 and n_pages > 1)
 
         # Determine band mode from first z-level
@@ -502,8 +502,9 @@ def view(filename=None):
     with open(viewer_path, "r") as f:
         html = f.read()
 
-    # Rewrite all relative paths to go through /dataset/ route
-    # Uses regex to catch deepzoom_RGBA, deepzoom_RGBA_16CH, deepzoom_RGB_12CH, etc.
+    # Rewrite quoted relative paths that start with openseadragon/ or deepzoom_ to go
+    # through the /dataset/ route (deepzoom_RGBA, deepzoom_RGBA_16CH, deepzoom_RGB_12CH, etc.).
+    # Other relative paths are left unchanged.
     html = re.sub(r'(["\'])openseadragon/', r'\1/dataset/openseadragon/', html)
     html = re.sub(r'(["\'])deepzoom_', r'\1/dataset/deepzoom_', html)
 

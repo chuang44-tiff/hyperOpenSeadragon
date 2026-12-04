@@ -475,12 +475,14 @@
     // unless the golden-string parity test (Part G.3) confirms a byte-identical
     // emit — until then buildLinearPassFragmentSrc stays verbatim above.
     //
-    // The wide PICASSO kernel reads input channels ch0..7 ONLY (the two input
-    // state texels on units 0+1); ch8..15 are not part of an N≤8 unmix.
+    // The wide PICASSO kernel reads the two input state texels on units 0+1
+    // (8 lanes): the gathered enabled channels in Mode 2, or Linear outputs
+    // 0..7 in Mode 3.
     //
-    // opts: { outputTexel: 0|1, fused: bool }
-    //   outputTexel 0 -> uses blocks (AA, AB) [rows 0..3 of the 8x8]
-    //   outputTexel 1 -> uses blocks (BA, BB) [rows 4..7]
+    // opts: { fused: bool } — the builder reads only `fused`. The same program
+    //   serves BOTH output texels: the CALLER picks the block pair it uploads
+    //   into uPaa/uPab per output texel — (AA, AB) for rows 0..3 of the 8x8,
+    //   (BA, BB) for rows 4..7.
     //   fused=false: plain kernel (float->float mid iteration), gl_FragColor = max(y,0)
     //   fused=true : final/K=1 pass (float|uint8 -> uint8), max->clamp255->/255
     function buildPicassoBlockPassSrc(opts) {
@@ -538,6 +540,30 @@
         '    vec4 y = max(uP * x, vec4(0.0));',
         '    y = clamp(y, 0.0, 255.0);',
         '    gl_FragColor = (y + vec4(0.5)) / 255.0;',
+        '}'
+    ].join('\n');
+
+    // PICASSO Mode-2 lane select (public issue #26): one RGBA output texel as a
+    // sum of four 0/1 mat4 lane selections, one per source texel. GATHER packs
+    // the enabled channels (spread over the layer textures on units 0..3) into
+    // 1 or 2 texels in ascending channel order; SCATTER writes kernel output
+    // lane j back to lane en[j] of its layer. Exact on uint8 data: each output
+    // lane sums at most one 1.0 x input term. Linked lazily by
+    // _ensurePicassoSelect (NOT by _initPicassoPrograms).
+    var PICASSO_SELECT_SRC = [
+        'precision highp float;',
+        'uniform sampler2D uS0;',
+        'uniform sampler2D uS1;',
+        'uniform sampler2D uS2;',
+        'uniform sampler2D uS3;',
+        'uniform mat4 uG0;',
+        'uniform mat4 uG1;',
+        'uniform mat4 uG2;',
+        'uniform mat4 uG3;',
+        'varying vec2 vTexCoord;',
+        'void main() {',
+        '    gl_FragColor = uG0 * texture2D(uS0, vTexCoord) + uG1 * texture2D(uS1, vTexCoord)',
+        '                 + uG2 * texture2D(uS2, vTexCoord) + uG3 * texture2D(uS3, vTexCoord);',
         '}'
     ].join('\n');
 
@@ -599,7 +625,7 @@
             // 300 entries ≈ ~1.2GB VRAM max — reasonable for modern GPUs
             this._tileCacheCap = 300;
             this._tileCacheBytes = 0;       // running sum of bytes(width*height*4) of cached tile textures
-            this._tileCacheByteBudget = 768 * 1024 * 1024; // 768MB post-settle VRAM budget (backed by the 300-entry cap)
+            this._tileCacheByteBudget = 768 * 1024 * 1024; // 768MB post-settle VRAM budget; independent of the 300-entry cap — whichever limit is hit first evicts
             this._evictionInterval = 60;    // check eviction every N frames
             this._evictionMaxAge = 240;     // evict tiles unused for N frames (~4s at 60fps)
             this._inactiveSettleInterval = 30; // settle inactive layers every N frames (not every frame)
@@ -723,9 +749,10 @@
             // lazy-allocated on the first updateUnmixConfig({active:true}) so
             // users who never enable Linear pay nothing.
             // _linearOutputReady gates the consumers (HyperBlend Pass 1
-            // texture binding + PICASSO source-tex switch); it is set inside
-            // _runLinearPass and cleared whenever Linear is disabled or the
-            // matrix is invalidated.
+            // texture binding + PICASSO source-tex switch). draw() derives it
+            // every frame from the production key (_linearProducedKey ===
+            // _rawFrameSeq:_unmixMatrixVersion:_numOutputs); _runLinearPass
+            // publishes the key only when it wrote every required target.
             // Two specialized programs: variant A writes outputs
             // 0..3, variant B writes outputs 4..7. B is compiled lazily on the
             // first M > 4 use. Per-program uniform/attrib caches + matrixUploaded
@@ -743,6 +770,12 @@
             this._linearFBOWidth_pre = 0;
             this._linearFBOHeight_pre = 0;
             this._linearOutputReady = false;
+            // Linear production tracking (issue #26 R8/R5).
+            this._rawFrameSeq = 0;              // ++ on every successful layer composite
+            this._unmixMatrixVersion = 0;       // ++ on every matrix / numOutputs update
+            this._linearProducedKey = null;     // key of the last COMPLETE Linear write
+            this._linearRetryFrames = 0;        // consecutive stale-key retry frames (cap 60)
+            this._linearRetryWarned = false;
 
             // PICASSO stage state — lazy alloc on first activation.
             // Ping-pong A/B are now SHARED single scalars (one float fboA + one float fboB),
@@ -778,6 +811,24 @@
             this._picassoKernelCastUniforms = {};
             this._picassoAttribs = {};
             this._picassoKernelCastAttribs = {};
+            // Mode-2 gather/scatter (public issue #26).
+            this._picassoSel = null;               // [2 {fbo,tex}] uint8 NEAREST: gathered input / N<=4 kernel output
+            this._picassoSelW = 0;
+            this._picassoSelH = 0;
+            this._picassoSelectProgram = null;     // PICASSO_SELECT_SRC program (lazy, _ensurePicassoSelect)
+            this._picassoSelectInfo = null;        // {program, uniforms, attribs}
+            this._picassoZeroTex = null;           // 1x1 zero texture for absent pass-one / select slots
+            this._picassoGatherKey = null;         // 'std:<mask>' | 'chain' | null; published by draw() only
+            this._picassoChainLinKey = null;       // Linear production key the cached chain output consumed
+            this._picassoMaskWarned = -1;          // D3: warn once per mask when popcount != N
+            this._picassoBoundMask = null;         // host-set enabled mask bound to an engaged raw-basis matrix (K4)
+            this._picassoOrphanMatrices = null;    // C3: matrices engaged over Linear outputs whose Linear went off
+            this._picassoFailKind = null;          // last reported stage failure (edge-triggers _onPicassoStateChange)
+            this._picassoChainHoleWarned = false;  // A9': one warn per transition into a layer-0 hole
+            // Optional host callback (E17/R2): called with 'alloc' | 'unsupported' |
+            // 'kernel' when the PICASSO stage fails, or 'orphan' when a Mode-3 matrix
+            // lost its Linear stage (C3). Edge-triggered. Never on context loss/restore.
+            this._onPicassoStateChange = null;
 
             try {
                 this._initWebGL();
@@ -880,6 +931,16 @@
                 self._picassoKernelCastProgram = null;  // fused program
                 self._picassoFBOWidth = 0;
                 self._picassoFBOHeight = 0;
+                // Mode-2 gather/scatter resources died with the context too;
+                // _ensurePicassoSelect / _ensurePicassoZeroTex rebuild lazily.
+                self._picassoSel = null;
+                self._picassoSelW = 0;
+                self._picassoSelH = 0;
+                self._picassoSelectProgram = null;
+                self._picassoSelectInfo = null;
+                self._picassoZeroTex = null;
+                self._picassoGatherKey = null;
+                self._picassoChainLinKey = null;
                 // The lost context invalidated the float-FBO extension objects
                 // probed at construction. Reset to null so _ensurePicassoResources
                 // re-runs _probePicassoExtensions() before re-creating FBOs —
@@ -897,6 +958,7 @@
                 self._linearFBOWidth_pre = 0;
                 self._linearFBOHeight_pre = 0;
                 self._linearOutputReady = false;
+                self._linearProducedKey = null;
                 try {
                     self._initWebGL();
                     if (self.viewer) self.viewer.forceRedraw();
@@ -1123,6 +1185,15 @@
                 // Block-pass programs (plain + fused-cast); freed alongside the N≤4 programs.
                 if (this._picassoBlockPlain && this._picassoBlockPlain.program) gl.deleteProgram(this._picassoBlockPlain.program);
                 if (this._picassoBlockFused && this._picassoBlockFused.program) gl.deleteProgram(this._picassoBlockFused.program);
+                // Mode-2 gather/scatter resources (2 Sel pairs + select program + zero texture).
+                if (this._picassoSel) {
+                    for (var psl = 0; psl < this._picassoSel.length; psl++) {
+                        if (this._picassoSel[psl].fbo) gl.deleteFramebuffer(this._picassoSel[psl].fbo);
+                        if (this._picassoSel[psl].tex) gl.deleteTexture(this._picassoSel[psl].tex);
+                    }
+                }
+                if (this._picassoSelectProgram) gl.deleteProgram(this._picassoSelectProgram);
+                if (this._picassoZeroTex) gl.deleteTexture(this._picassoZeroTex);
                 // Linear pre-blend resources
                 for (var lpi = 0; lpi < this._linearFBOs.length; lpi++) {
                     if (this._linearFBOs[lpi]) gl.deleteFramebuffer(this._linearFBOs[lpi]);
@@ -1143,6 +1214,11 @@
             this._picassoFloat2 = null;
             this._picassoBlockPlain = null;
             this._picassoBlockFused = null;
+            this._picassoSel = null;
+            this._picassoSelectProgram = null;
+            this._picassoSelectInfo = null;
+            this._picassoZeroTex = null;
+            this._picassoGatherKey = null;
             this._linearFBOs = [null, null];
             this._linearFBOTextures = [null, null];
             this._linearProgram = null;
@@ -1150,6 +1226,7 @@
             this._linearProgramB = null;
             this._linearMatrixUploadedB = false;
             this._linearOutputReady = false;
+            this._linearProducedKey = null;
             // Guided filter handle reset (post-destroy clean state).
             this._guidedSquareProgram = null;
             this._guidedBoxProgram = null;
@@ -1467,6 +1544,8 @@
                 // Setting false when totalTilesComposited=0 caused needsComposite=true
                 // every frame, running the full path endlessly doing nothing.
                 this._texturesValid = true;
+                // R8: a new raw composite makes every derived Linear output stale.
+                this._rawFrameSeq++;
 
                 // Raise events for compatibility
                 for (var ei = 0; ei < activeLayers.length; ei++) {
@@ -1514,79 +1593,118 @@
             if (!this._picassoActive && this._picassoFBOsAllocated) {
                 this._freePicassoFBOs();
             }
+            // C3: the orphan marker (set by updateUnmixConfig when Linear goes off
+            // under an engaged Mode-3 matrix) only means something while engaged;
+            // likewise the edge-trigger state of the failure report, so a later
+            // engagement reports its own first failure.
+            if (!this._picassoActive) {
+                this._picassoOrphanMatrices = null;
+                this._picassoFailKind = null;
+            }
 
             // ---- Linear pre-blend stage ----
             // Lifts the matrix multiply that used to live inside Pass 1 into a
             // dedicated FBO write. Runs whenever Linear is enabled — the chain
             // discriminator (_chainAllowed) only affects what consumes the
             // output (PICASSO source in Mode 3; HyperBlend Pass 1 in Mode 1).
-            // Re-runs on every frame that reached the FULL path (texture
-            // contents may have changed); fast-path frames inherit the cached
-            // FBO until the next viewport/tile/z change.
+            // R8: readiness is a production key, not an inference from the
+            // texture handle. The pass re-runs on every full-path frame AND on
+            // any frame whose key is stale (a skipped or partial write is retried
+            // on the next frame instead of waiting for the next composite).
+            // _linearOutputReady stays a plain boolean (the frozen
+            // _runPicassoKernel reads it) and is true only on a key match.
             this._linearOutputReady = false;
-            if (this._unmixEnabled && this._unmixMatrix && needsComposite) {
-                this._runLinearPass(canvasW, canvasH);
-            } else if (this._unmixEnabled && this._unmixMatrix) {
-                // Fast path: matrix unchanged + FBOs valid — Linear output
-                // from the previous frame is still on the GPU, just mark ready
-                // so the binding swap below picks it up.
-                this._linearOutputReady = !!(this._linearFBOTextures[0]);
+            if (this._unmixEnabled && this._unmixMatrix) {
+                var linKey = this._rawFrameSeq + ':' + this._unmixMatrixVersion + ':' + this._numOutputs;
+                if (needsComposite || this._linearProducedKey !== linKey) {
+                    this._runLinearPass(canvasW, canvasH);
+                }
+                this._linearOutputReady = (this._linearProducedKey === linKey);
             }
 
-            // ---- PICASSO stage: K iterations of max(0, P^(k) @ x) per layer ----
-            // Runs between the composite/bind block and Pass 1; transforms each
-            // per-layer uint8 RGBA FBO into a recovered uint8 RGBA texture, then
-            // rebinds those textures to units 0..3 so the HyperBlend shader sees
-            // them as if they were the raw layer FBOs.
-            // The gate allows Mode 3. PICASSO runs in Mode 2
-            // (Linear off) AND in Mode 3 (chain allowed — Linear's abundance
-            // FBO feeds PICASSO's initial blit via the source-tex switch
-            // wired inside _runPicassoKernel). When Linear is on but
-            // the chain dim contract fails, the throw in updatePicassoConfig
-            // refused activation upstream — _picassoActive would be false here.
-            if (this._picassoActive && this._picassoMatricesUploaded && (!this._unmixEnabled || this._chainAllowed())) {
-                // Lazy-(re)create PICASSO programs/FBOs — covers context-restore,
-                // where the restore handler dropped them and set _picassoSupported
-                // back to null so the ensure helper re-probes the float extensions.
-                // Cache the kernel output across fast-path frames.
-                // Recompute only when the FBO contents changed (needsComposite)
-                // or the cached Out textures are not yet valid; otherwise just
-                // rebind the cached Out textures over the raw layer textures the
-                // fast path just bound to units 0..3.
-                if (needsComposite || !this._picassoOutputReady) {
-                    if (this._ensurePicassoResources(canvasW, canvasH)) {
-                        // Mark ready only if the kernel actually executed its body
-                        // (it has silent early-returns). A cached frame must never
-                        // rebind empty/stale Out textures.
-                        if (this._runPicassoKernel(activeLayers)) {
-                            this._picassoOutputReady = true;
-                        }
+            // ---- PICASSO stage ----
+            // Runs between the composite/bind block and Pass 1. The route is
+            // decided on EVERY frame (not only on full-path frames):
+            //   'std'   Mode 2 (Linear off): GATHER the enabled channels
+            //           (ascending internal index) into 1-2 texels, run the frozen
+            //           kernel on them, SCATTER output j back to channel en[j]'s
+            //           lane of its layer (_runPicassoStandalone). Disabled lanes
+            //           are 0. Cache key 'std:<enabled mask>', so a mask change
+            //           re-gathers even on a fast-path frame.
+            //   'chain' Mode 3 (Linear on, _chainAllowed, Linear output produced
+            //           for this frame, layer 0 present for N<=4): the frozen
+            //           kernel reads the Linear output texel(s).
+            //   null    nothing valid to run: Linear output stale (retried, R5),
+            //           layer-0 hole (A9'), Linear/PICASSO dim mismatch, or a
+            //           Mode-3 matrix whose Linear stage went off (C3 orphan). Pass
+            //           one then shows the Linear output (Linear on, R6) or the raw
+            //           layers (Linear off) — never a silent 'std' re-route.
+            // Only draw() publishes _picassoGatherKey, after a run that wrote its
+            // outputs; every failure leaves the stage unready with the key null.
+            if (this._picassoActive && this._picassoMatricesUploaded) {
+                var pRoute = null;
+                var pWhy = null;
+                if (!this._unmixEnabled) {
+                    if (this._picassoOrphanMatrices !== null && this._picassoOrphanMatrices === this._picassoMatrices) {
+                        pWhy = 'orphan';
                     } else {
-                        // Ensure failed post-restore (e.g. float renderability gone on
-                        // this restored context). The HTML ENGAGED badge won't auto-clear
-                        // — accepted degraded state; warn once is sufficient context.
-                        $.console.warn('[HyperBlendWebGLDrawer] PICASSO resources unavailable — skipping kernel (degraded after context restore?)');
+                        pRoute = 'std';
                     }
+                } else if (!this._chainAllowed()) {
+                    pWhy = 'dims';
+                } else if (!this._linearOutputReady) {
+                    pWhy = 'stale';
+                } else if (this._picassoN <= 4 && !activeLayers[0]) {
+                    pWhy = 'hole';
                 } else {
-                    // Fast path: kernel output still valid on the GPU — rebind the
-                    // cached Out textures (the fast-path raw-texture rebind above
-                    // clobbered units 0..3 and must be overridden).
-                    // Derive `chained` with the SAME expression the
-                    // kernel uses (_chainAllowed() && _linearOutputReady) so the
-                    // cached rebind matches the mode the kernel last ran in.
-                    // _linearOutputReady is already settled above (the Linear
-                    // stage at L1205-1213 precedes this PICASSO stage). Under
-                    // chained, only Out[0] is meaningful — Out[1..3] are stale —
-                    // so the rebind must restrict to unit 0, leaving units 1..3
-                    // on the raw layer textures the fast path just bound.
-                    var chainedCached = this._chainAllowed() && this._linearOutputReady;
-                    this._rebindPicassoOutputs(activeLayers, chainedCached);
+                    pRoute = 'chain';
+                }
+                if (pWhy !== 'stale') {
+                    this._linearRetryFrames = 0;
+                    this._linearRetryWarned = false;
+                }
+                if (pWhy !== 'hole') {
+                    this._picassoChainHoleWarned = false;
+                }
+                var pKey = (pRoute === 'std') ? ('std:' + this._picassoEnabledMask()) : pRoute;
+                if (pRoute === null) {
+                    this._picassoOutputReady = false;
+                    this._picassoGatherKey = null;
+                    if (this._unmixEnabled) {
+                        this._bindLinearOutputsForPassOne(activeLayers);
+                    } else {
+                        this._bindPassOneUnits(activeLayers, false);
+                    }
+                    if (pWhy === 'stale') {
+                        this._scheduleLinearRetry();
+                    } else if (pWhy === 'orphan') {
+                        // C3 via a direct updateUnmixConfig({active:false}): tell the
+                        // host so it can end the engagement (it needs a fresh Apply).
+                        this._reportPicassoFailure('orphan');
+                    } else if (pWhy === 'hole' && !this._picassoChainHoleWarned) {
+                        this._picassoChainHoleWarned = true;
+                        $.console.warn('[HyperBlendWebGLDrawer] Mode-3 PICASSO paused: layer 0 is absent this frame; showing the Linear output without PICASSO.');
+                    }
+                } else if (needsComposite || !this._picassoOutputReady || pKey !== this._picassoGatherKey ||
+                           (pRoute === 'chain' && this._picassoChainLinKey !== this._linearProducedKey)) {
+                    this._runPicassoStage(activeLayers, pRoute, pKey, canvasW, canvasH);
+                } else if (pRoute === 'std') {
+                    // Cached Mode-2 frame: Out[l] for every present layer.
+                    if (!this._bindPassOneUnits(activeLayers, true)) {
+                        this._picassoStageFailed(activeLayers, pRoute, 'alloc');
+                    }
+                } else if (this._picassoChainOutputsReady(activeLayers)) {
+                    // Cached Mode-3 frame: Out[0] (N<=4) or Out2 (N>4).
+                    this._rebindPicassoOutputs(activeLayers, true);
+                } else {
+                    this._picassoStageFailed(activeLayers, pRoute, 'alloc');
                 }
             }
 
             // ---- Mode 1 texture binding swap ----
-            // PICASSO already rebinds units 0..3 to its output textures inside
-            // _runPicassoKernel (Mode 2). For Mode 1 (Linear only), swap unit 0
+            // When PICASSO is engaged the PICASSO stage above has already bound
+            // units 0..3 (its outputs, or the R6 / raw fallback). For Mode 1
+            // (Linear only), swap unit 0
             // (and unit 1 when M > 4) to point at the Linear pre-blend FBO
             // textures. Units beyond the active output count stay bound to the
             // raw layer FBOs from earlier — the HTML guarantees channels at
@@ -1717,7 +1835,7 @@
                 var pp = this._postProcessUniforms;
                 var ppc = this._postProcessConfig;
                 // Mirror the shipped Pass-1 3.2 gate — re-upload the
-                // 12-uniform block only when the config changed (or the program
+                // 11-uniform block only when the config changed (or the program
                 // was (re)created). useProgram, input binding and the quad draw
                 // below stay unconditional. Flag set in updatePostProcessConfig
                 // and on Beer's program (re)link in _initWebGL (init + restore).
@@ -1809,14 +1927,30 @@
             // Check if any channel's enabled state changed — if so, a previously
             // skipped layer's FBO may be empty and needs a full re-composite
             var enabledChanged = false;
+            // K4 (issue #26): while PICASSO is engaged with a host-bound raw-basis
+            // matrix (the host sets _picassoBoundMask), the enabled set is the
+            // matrix's channel set and must not change underneath it. A differing
+            // enabled set is refused per bit (h and gain are still accepted). With
+            // no bound mask (direct API matrix) the D3 first-N fallback applies.
+            var boundMask = (this._picassoActive && typeof this._picassoBoundMask === 'number') ? this._picassoBoundMask : null;
+            if (boundMask !== null) {
+                var inMask = 0;
+                for (var bm = 0; bm < 16; bm++) {
+                    if (config[bm] && config[bm].enabled) inMask |= (1 << bm);
+                }
+                if (inMask !== boundMask) {
+                    $.console.warn('[HyperBlendWebGLDrawer] updateChannelConfig: enabled channels differ from the set bound to the engaged PICASSO matrix; keeping the bound channels (turn PICASSO off to change them).');
+                }
+            }
             for (var i = 0; i < 16; i++) {
-                if (this._channelConfig[i].enabled !== !!config[i].enabled) {
+                var wantEnabled = (boundMask !== null) ? !!((boundMask >> i) & 1) : !!config[i].enabled;
+                if (this._channelConfig[i].enabled !== wantEnabled) {
                     enabledChanged = true;
                 }
                 this._channelConfig[i].h = config[i].h;
                 // S/V no longer stored: S is hardcoded 1.0, V was redundant with Gain
                 this._channelConfig[i].gain = config[i].gain;
-                this._channelConfig[i].enabled = !!config[i].enabled;
+                this._channelConfig[i].enabled = wantEnabled;
                 // NB: RGB-mode alpha-slot locking is NOT applied here. Doing so would
                 // destructively clear .enabled during the Apply push that runs BEFORE
                 // _unmixEnabled is set, permanently killing genuine unmix outputs. The
@@ -1855,6 +1989,9 @@
          */
         invalidateTextures() {
             this._texturesValid = false;
+            // A state change re-arms the bounded Linear retry (R5).
+            this._linearRetryFrames = 0;
+            this._linearRetryWarned = false;
         }
 
         /**
@@ -1866,6 +2003,21 @@
             // place, so a shallow .slice() would let a "saved" snapshot silently
             // mutate. Return fresh {h, gain, enabled} objects to break aliasing.
             return this._channelConfig.map(c => ({ h: c.h, gain: c.gain, enabled: c.enabled }));
+        }
+
+        /**
+         * Mode-2 PICASSO input set: bit i set iff channel i (0-based internal) is
+         * enabled. Deliberately NOT filtered by _lockedChannels — the gather and
+         * scatter follow exactly the enabled flags the host pushed.
+         * @returns {number} 16-bit mask
+         */
+        _picassoEnabledMask() {
+            var m = 0;
+            for (var i = 0; i < 16; i++) {
+                var c = this._channelConfig[i];
+                if (c && c.enabled) m |= (1 << i);
+            }
+            return m;
         }
 
         /**
@@ -2188,6 +2340,15 @@
                     // Sized to the current canvas; _runLinearPass calls
                     // _ensureLinearResources again to handle subsequent resize.
                     this._ensureLinearResources(this.canvas.width, this.canvas.height);
+                    // A Linear program that failed to compile or link can never
+                    // run: refuse the engage instead of drawing the raw channels
+                    // under the output hues. (An FBO that cannot be sized yet,
+                    // e.g. a 0x0 canvas, is retried by _runLinearPass.) The host
+                    // sees _unmixEnabled stay false and reverts its engaged UI.
+                    if (this._gl && !this._contextLost && !this._linearProgram) {
+                        $.console.error('[HyperBlendWebGLDrawer] Linear unmixing unavailable: the Linear shader program failed to build; engage refused.');
+                        wantEnabled = false;
+                    }
                 }
                 if (wantEnabled !== wasEnabled) {
                     if (wantEnabled) {
@@ -2213,7 +2374,19 @@
                         // the definitive on/off signal.
                         this._unmixEnabled = false;
                         this._linearOutputReady = false;
+                        this._linearProducedKey = null;
                         this._texturesValid = false;
+                        // C3: Linear can only be on together with PICASSO if PICASSO
+                        // was engaged AFTER Linear (the enable branch above throws
+                        // otherwise), i.e. its matrix is over Linear outputs. Mark
+                        // that upload as orphaned: draw() routes it to null (no
+                        // silent 'std' re-route onto raw channels) until a fresh
+                        // updatePicassoConfig upload replaces the matrices array.
+                        if (this._picassoActive) {
+                            this._picassoOrphanMatrices = this._picassoMatrices;
+                            this._picassoOutputReady = false;
+                            this._picassoGatherKey = null;
+                        }
                         // O4: free the stage's 2 canvas RGBA8 targets instead of
                         // leaving them resident after a toggle-off. Re-enable
                         // reallocs via the existing lazy path (enable branch calls
@@ -2227,6 +2400,7 @@
             if (config.matrix) {
                 this._unmixMatrix.set(config.matrix);
                 this._unmixMatrixDirty = true;
+                this._unmixMatrixVersion++;   // R8: any produced Linear output is now stale
                 // Matrix changed mid-session: invalidate the cached pre-blend
                 // FBO content so the next draw recomputes via _runLinearPass.
                 this._texturesValid = false;
@@ -2234,6 +2408,7 @@
             }
             if (typeof config.numOutputs !== 'undefined') {
                 this._numOutputs = config.numOutputs;
+                this._unmixMatrixVersion++;   // R8: a numOutputs-only update invalidates the chain
                 // numOutputs is the one config path that does NOT set
                 // _texturesValid=false but can flip _chainAllowed() (which compares
                 // _numOutputs === _picassoN). Clear the cache so the next eligible
@@ -2244,6 +2419,9 @@
             // rebuild so an unmix on/off toggle re-evaluates it even when no channel
             // config push follows (e.g. Clear restoring raw blending).
             this._channelUniformsDirty = true;
+            // A state change re-arms the bounded Linear retry (R5).
+            this._linearRetryFrames = 0;
+            this._linearRetryWarned = false;
             if (this.viewer) {
                 this.viewer.forceRedraw();
             }
@@ -2449,11 +2627,17 @@
          * Per-pixel readPixels at 2048² would take >10 minutes — this path is the
          * only way the integration test can dump the recovered image at scale.
          *
-         * STALENESS: in Mode-3 chained PICASSO the kernel skips layers
-         * 1..3, so _picassoFBO_Out[1..3] are stale. Only layerIdx 0 reflects the
-         * current frame under chained Mode 3; Mode 2 keeps all 4 outputs current.
-         * @param {number} layerIdx 0..3 (only 0 is current in Mode-3 chained)
-         * @returns {Uint8Array|null} length = W*H*4, RGBA in WebGL bottom-up order
+         * Which _picassoFBO_Out[layerIdx] is current depends on the route:
+         *   - Mode 2 (standalone): Out[l] is valid for every present layer l —
+         *     the gather/kernel/scatter writes the outputs back to the enabled
+         *     channels' lanes (non-enabled lanes are 0).
+         *   - Mode 3 (chained), N<=4: only Out[0] is valid (layers 1..3 are
+         *     skipped by the kernel; their Out textures are stale).
+         *   - Mode 3 (chained), N>4: Out[*] are stale; the result lives in
+         *     _picassoOut2 (not readable through this method).
+         * @param {number} layerIdx 0..imagesPerZ-1
+         * @returns {Uint8Array|null} length = W*H*4, RGBA flipped to top-down row
+         *          order (gl.readPixels is bottom-up; the body flips it)
          */
         readPicassoLayerFull(layerIdx) {
             var gl = this._gl;
@@ -2487,7 +2671,7 @@
             var checks = [];
             var gl = this._gl;
 
-            // [1] Parser shape gate: K in 1..10 AND N in 2..4 (RGBA-packed kernel).
+            // [1] Parser shape gate: K in 1..10 AND N in 2..8 (N<=4 one RGBA texel, 5..8 two).
             (function (self) {
                 var ok = self._picassoN >= 2 && self._picassoN <= 8 && self._picassoK >= 1 && self._picassoK <= 10;
                 checks.push({
@@ -2829,7 +3013,15 @@
                 });
             })(this);
 
-            // [7] CPU/GPU round-trip per active layer at canvas center.
+            // [7] CPU/GPU round-trip at canvas center.
+            //   Mode 2 (standalone gather/scatter): en = the gathered channels
+            //   (from the published gather key, else the live enabled mask).
+            //   x[j] = raw channel en[j] (0 for j >= en.length). The GPU stage
+            //   (Sel[1] for N<=4, _picassoOut2 for N>4) must match the CPU oracle
+            //   within 1 LSB, AND every scattered Out lane en[j] must equal stage
+            //   lane j exactly.
+            //   Mode 3 (chained): x = the Linear output texel(s) (_linearFBOs[0],
+            //   and [1] for N>4); the output is Out[0] (N<=4) or _picassoOut2.
             (function (self) {
                 var ok = true;
                 var details = [];
@@ -2841,87 +3033,84 @@
                     var h = self.canvas.height;
                     var px = Math.floor(w / 2);
                     var py = Math.floor(h / 2);
-                    var mp = { N: self._picassoN, K: self._picassoK, P: self._picassoMatrices };
-                    var buf = new Uint8Array(4);
-                    if (self._picassoN > 4) {
-                        // ---- N>4: outputs live in _picassoOut2 (NOT _picassoFBO_Out). ----
-                        // Read BOTH output texels into an 8-element buffer and compare
-                        // against the N-generic CPU oracle at mp.N = _picassoN. No li loop:
-                        // the two texels hold all N components (ch0..3 + ch4..7).
-                        if (!self._picassoOut2 || self._picassoOut2.length < 2) {
+                    var N = self._picassoN;
+                    var mp = { N: N, K: self._picassoK, P: self._picassoMatrices };
+                    var readPx = function (fbo) {
+                        if (!fbo) return null;
+                        var b = new Uint8Array(4);
+                        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+                        gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, b);
+                        return b;
+                    };
+                    var fmt = function (label, x, cpu, gpu, maxD) {
+                        return label + ' mixed=[' + Array.from(x).join(',') +
+                            '] cpu=[' + Array.from(cpu).join(',') +
+                            '] gpu=[' + Array.from(gpu).join(',') + '] max|Δ|=' + maxD;
+                    };
+                    var out2 = self._picassoOut2;
+                    var out2A = (out2 && out2[0]) ? out2[0].fbo : null;
+                    var out2B = (out2 && out2[1]) ? out2[1].fbo : null;
+                    var x = new Float32Array(N);
+                    var stage = new Float32Array(N);
+                    var cpu, maxD, c;
+                    if (self._chainAllowed()) {
+                        // ---- Mode 3: PICASSO input = the Linear output texel(s). ----
+                        var linA = readPx(self._linearFBOs[0]);
+                        var linB = (N > 4) ? readPx(self._linearFBOs[1]) : null;
+                        var outA = (N > 4) ? readPx(out2A) : readPx(self._picassoFBO_Out[0]);
+                        var outB = (N > 4) ? readPx(out2B) : null;
+                        if (!linA || !outA || (N > 4 && (!linB || !outB))) {
                             ok = false;
-                            details.push('N>4 but _picassoOut2 not allocated');
+                            details.push('Mode-3 chained: Linear output or PICASSO output target missing');
                         } else {
-                            // CPU oracle input: the two raw input state texels at (px,py),
-                            // mirroring what the wide kernel reads (Mode 2: raw layers 0+1;
-                            // Mode 3: linear texels — both excluded here by the Mode-2 harness
-                            // guard, identical to the N≤4 chained-skip rationale above).
-                            var inBufA = new Uint8Array(4);
-                            var inBufB = new Uint8Array(4);
-                            gl.bindFramebuffer(gl.FRAMEBUFFER, self._layerFBOs[0]);
-                            gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, inBufA);
-                            gl.bindFramebuffer(gl.FRAMEBUFFER, self._layerFBOs[1]);
-                            gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, inBufB);
-                            var mixed8 = new Float32Array(8);
-                            for (var mc = 0; mc < 4; mc++) {
-                                mixed8[mc] = inBufA[mc];
-                                mixed8[mc + 4] = inBufB[mc];
+                            for (c = 0; c < N; c++) {
+                                x[c] = (c < 4) ? linA[c] : linB[c - 4];
+                                stage[c] = (c < 4) ? outA[c] : outB[c - 4];
                             }
-                            // _picassoCPUKernel is N-generic (loops j<mp.N); mp.N=_picassoN.
-                            var cpu8 = self._picassoCPUKernel(mixed8, mp);
-                            // GPU: read both output texels.
-                            var gpuA = new Uint8Array(4);
-                            var gpuB = new Uint8Array(4);
-                            gl.bindFramebuffer(gl.FRAMEBUFFER, self._picassoOut2[0].fbo);
-                            gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, gpuA);
-                            gl.bindFramebuffer(gl.FRAMEBUFFER, self._picassoOut2[1].fbo);
-                            gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, gpuB);
-                            var gpu8 = new Float32Array(8);
-                            for (var gc = 0; gc < 4; gc++) {
-                                gpu8[gc] = gpuA[gc];
-                                gpu8[gc + 4] = gpuB[gc];
-                            }
-                            var maxD8 = 0;
-                            for (var cc = 0; cc < self._picassoN; cc++) {
-                                var dd = Math.abs(gpu8[cc] - cpu8[cc]);
-                                if (dd > maxD8) maxD8 = dd;
-                            }
-                            if (maxD8 > 1) ok = false;
-                            details.push('N=' + self._picassoN + ' mixed=[' + Array.from(mixed8).join(',') +
-                                '] cpu=[' + Array.from(cpu8).join(',') +
-                                '] gpu=[' + Array.from(gpu8).join(',') + '] max|Δ|=' + maxD8);
+                            cpu = self._picassoCPUKernel(x, mp);
+                            maxD = 0;
+                            for (c = 0; c < N; c++) maxD = Math.max(maxD, Math.abs(stage[c] - cpu[c]));
+                            if (maxD > 1) ok = false;
+                            details.push(fmt((N > 4 ? 'N=' + N : 'L0') + ' chained', x, cpu, stage, maxD));
                         }
                     } else {
-                        // ---- N≤4 path — reads _picassoFBO_Out[li]. Out is
-                        // sized to imagesPerZ, so skip layers beyond it (previously every
-                        // layer 0..3 always existed). ----
-                        for (var li = 0; li < self._layerFBOs.length; li++) {
-                            // In Mode-3 chained PICASSO the kernel skips
-                            // layers 1..3 (their _picassoFBO_Out are stale), so the
-                            // CPU/GPU round-trip is only meaningful for layer 0.
-                            // Skip li>0 when chained to keep the check honest. (The
-                            // harness runs this in Mode 2 where all layers are valid;
-                            // this guard protects against accidental Mode-3 runs.)
-                            if (self._chainAllowed() && li > 0) continue;
-                            if (li >= self._picassoFBO_Out.length) continue;
-                            // Sample raw layer
-                            gl.bindFramebuffer(gl.FRAMEBUFFER, self._layerFBOs[li]);
-                            gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-                            var mixed = new Float32Array([buf[0], buf[1], buf[2], buf[3]]);
-                            // Run CPU reference
-                            var cpu = self._picassoCPUKernel(mixed, mp);
-                            // Sample GPU output
-                            gl.bindFramebuffer(gl.FRAMEBUFFER, self._picassoFBO_Out[li]);
-                            gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-                            var maxD = 0;
-                            for (var c = 0; c < 4; c++) {
-                                var d = Math.abs(buf[c] - cpu[c]);
-                                if (d > maxD) maxD = d;
+                        // ---- Mode 2: gathered enabled channels -> kernel -> scatter. ----
+                        var key = self._picassoGatherKey;
+                        var mask = (typeof key === 'string' && key.indexOf('std:') === 0)
+                            ? (parseInt(key.slice(4), 10) | 0) : self._picassoEnabledMask();
+                        var en = [];
+                        for (c = 0; c < 16; c++) if ((mask >> c) & 1) en.push(c);
+                        var rawPx = {};
+                        for (c = 0; c < N; c++) {
+                            if (c >= en.length) { x[c] = 0; continue; }
+                            var rl = en[c] >> 2;
+                            if (!(rl in rawPx)) rawPx[rl] = readPx(self._layerFBOs[rl]);
+                            x[c] = rawPx[rl] ? rawPx[rl][en[c] & 3] : 0;
+                        }
+                        var stA = (N > 4) ? readPx(out2A)
+                            : readPx(self._picassoSel && self._picassoSel[1] ? self._picassoSel[1].fbo : null);
+                        var stB = (N > 4) ? readPx(out2B) : null;
+                        if (!stA || (N > 4 && !stB)) {
+                            ok = false;
+                            details.push('Mode-2: kernel stage target missing (' +
+                                (N > 4 ? '_picassoOut2' : '_picassoSel[1]') + ')');
+                        } else {
+                            for (c = 0; c < N; c++) stage[c] = (c < 4) ? stA[c] : stB[c - 4];
+                            cpu = self._picassoCPUKernel(x, mp);
+                            maxD = 0;
+                            for (c = 0; c < N; c++) maxD = Math.max(maxD, Math.abs(stage[c] - cpu[c]));
+                            // Scatter exactness: Out[en[j]>>2] lane en[j]&3 === stage lane j.
+                            var outPx = {};
+                            var bad = [];
+                            for (c = 0; c < Math.min(N, en.length); c++) {
+                                var ol = en[c] >> 2;
+                                if (!(ol in outPx)) outPx[ol] = readPx(self._picassoFBO_Out[ol]);
+                                if (!outPx[ol] || outPx[ol][en[c] & 3] !== stage[c]) bad.push(c);
                             }
-                            if (maxD > 1) ok = false;
-                            details.push('L' + li + ' mixed=[' + Array.from(mixed).join(',') +
-                                '] cpu=[' + Array.from(cpu).join(',') +
-                                '] gpu=[' + Array.from(buf).join(',') + '] max|Δ|=' + maxD);
+                            if (maxD > 1 || bad.length > 0) ok = false;
+                            details.push(fmt('N=' + N, x, cpu, stage, maxD) +
+                                '; scatter ' + (bad.length ? 'MISMATCH at j=' + bad.join(',') : 'exact') +
+                                ' en=[' + en.slice(0, N).join(',') + ']');
                         }
                     }
                     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -3441,6 +3630,11 @@
             this._picassoFBOWidth = 0;
             this._picassoFBOHeight = 0;
             this._picassoOutputReady = false;
+            // Mode-2 gather targets go with the stage; the select program and the
+            // 1x1 zero texture stay (a few bytes), like the kernel programs.
+            this._freePicassoSel();
+            this._picassoGatherKey = null;
+            this._picassoChainLinKey = null;
         }
 
         // ---- Internal: run K iterations of max(0, P^(k) @ x) per active layer ----
@@ -3599,13 +3793,16 @@
         // 8 channels = 2 RGBA texels. K=1 => 2 draws (one fused-cast pass per
         // output texel). K>1 => 2 plain draws/iter through 4 float FBOs, final
         // iter fused-cast to the 2 uint8 Out texels. Input texels:
-        //   Mode 2 (standalone): raw layers 0+1 (_layerFBOTextures[0],[1]).
+        //   Mode 2 (standalone): the two GATHERED texels _picassoSel[0]/[1]
+        //                        (enabled channels in ascending order), passed
+        //                        explicitly as (inA, inB) by _runPicassoStandalone.
         //   Mode 3 (chained):    _linearFBOTextures[0] AND [1] (Pass B ran
-        //                        because _numOutputs===_picassoN>4 ⇒ >4).
-        // Output texels -> _picassoOut2[0] (ch0..3), _picassoOut2[1] (ch4..7),
-        // rebound to units 0+1 for HyperBlend Pass 1 (ch8..15 stay disabled).
-        // The wide kernel reads input channels ch0..7 ONLY.
-        _runPicassoKernelWide(activeLayers) {
+        //                        because _numOutputs===_picassoN>4 ⇒ >4); called
+        //                        by the frozen _runPicassoKernel with no inputs.
+        // Output texels -> _picassoOut2[0] (lanes 0..3), _picassoOut2[1] (lanes
+        // 4..7). Mode 3 rebinds them to units 0+1 for HyperBlend Pass 1; Mode 2
+        // scatters them back to the enabled channels' Out[l] lanes afterwards.
+        _runPicassoKernelWide(activeLayers, explicitA, explicitB) {
             var gl = this._gl;
             if (!this._picassoBlockPlain || !this._picassoBlockFused) return false;
             if (!this._picassoOut2 || this._picassoOut2.length < 2) return false;
@@ -3625,9 +3822,13 @@
             var w = this._picassoFBOWidth, h = this._picassoFBOHeight;
 
             var chained = this._chainAllowed() && this._linearOutputReady;
-            // Select the two input state texels (units 0 + 1).
+            // Select the two input state texels (units 0 + 1). Explicit inputs
+            // (the Mode-2 gathered texels) bypass the chained/raw selection.
             var inA, inB;
-            if (chained && this._linearFBOTextures[0] && this._linearFBOTextures[1]) {
+            if (explicitA && explicitB) {
+                inA = explicitA;
+                inB = explicitB;
+            } else if (chained && this._linearFBOTextures[0] && this._linearFBOTextures[1]) {
                 inA = this._linearFBOTextures[0];   // Linear ch0..3
                 inB = this._linearFBOTextures[1];   // Linear ch4..7
             } else {
@@ -3680,14 +3881,19 @@
             pass(this._picassoBlockFused, srcA, srcB, bf.BA, bf.BB, this._picassoOut2[1].fbo);
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            // Rebind both output texels to units 0+1 (units 2,3 keep raw/cleared
-            // content; ch8..15 disabled in Pass 1).
+            // Rebind both output texels to units 0+1 (the Mode-3 consumer; units
+            // 2,3 keep their earlier bindings, ch8..15 disabled in Pass 1). Mode 2
+            // re-binds all four units itself in the scatter that follows.
             gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this._picassoOut2[0].tex);
             gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this._picassoOut2[1].tex);
             return true;
         }
 
         // ---- Internal: rebind cached PICASSO Out textures to units 0..3 ----
+        // CHAINED (Mode 3) route only: Mode 2 binds its scattered Out[l] through
+        // _bindPassOneUnits. The frozen _runPicassoKernel still calls this with
+        // chained=false at the end of a Mode-2 run (on the swapped single-layer
+        // job); that binding is transient — the scatter rebinds all four units.
         // Extracted from _runPicassoKernel. On cached fast-path frames
         // the kernel is skipped but the fast path rebinds the RAW layer FBO
         // textures to units 0..3 — those must be overridden by the cached PICASSO
@@ -3710,8 +3916,8 @@
         _rebindPicassoOutputs(activeLayers, chained) {
             var gl = this._gl;
             if (!gl) return;
-            if (this._picassoN > 4) {
-                // N>4: the 2 output texels live in _picassoOut2 (units 0+1).
+            if (this._picassoN > 4 && chained) {
+                // N>4 chained: the 2 output texels live in _picassoOut2 (units 0+1).
                 if (this._picassoOut2 && this._picassoOut2[0] && this._picassoOut2[1]) {
                     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this._picassoOut2[0].tex);
                     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this._picassoOut2[1].tex);
@@ -3728,6 +3934,456 @@
                 gl.activeTexture(gl.TEXTURE0 + bi);
                 gl.bindTexture(gl.TEXTURE_2D, this._picassoTex_Out[bi]);
             }
+        }
+
+        // =====================================================================
+        //  PICASSO MODE-2 GATHER / SCATTER (public issue #26)
+        //  In Mode 2 the N×N matrix applies to the ENABLED channels: matrix
+        //  index j = the j-th enabled channel in ascending internal index (the
+        //  worker's buildRoute1Stack order). The GPU gathers those channels into
+        //  1 (N<=4) or 2 (N 5..8) texels, runs the unchanged frozen kernel on
+        //  them, and scatters output j back to channel en[j]'s lane. If the
+        //  enabled count differs from N (direct API callers only — the host
+        //  refuses that at Apply), the first N enabled channels are used and
+        //  missing inputs are 0 (warned once per mask).
+        // =====================================================================
+
+        // ---- Internal: pure lane-select matrices for the gather/scatter passes ----
+        // No `this`, no GL (tests/test_picasso_lane_select.mjs extracts the body).
+        // enabledIdx: ascending 0-based internal channel ids; only the first N used.
+        // Returns gather[T][4] and scatter[4][2] GL column-major mat4 uniforms
+        // (entry (row r, col c) at index c*4 + r), T = N > 4 ? 2 : 1:
+        //   gather[t][l](r, c)  = 1 iff j = 4t+r < en.length and en[j] = 4l+c
+        //   scatter[l][s](c, r) = 1 iff j = 4s+r < en.length and en[j] = 4l+c
+        _picassoLaneSelect(enabledIdx, N) {
+            var en = enabledIdx.slice(0, N);
+            var T = N > 4 ? 2 : 1;
+            var gather = [];
+            var scatter = [];
+            var t, l, j;
+            for (t = 0; t < T; t++) {
+                var gt = [];
+                for (l = 0; l < 4; l++) gt.push(new Float32Array(16));
+                gather.push(gt);
+            }
+            for (l = 0; l < 4; l++) scatter.push([new Float32Array(16), new Float32Array(16)]);
+            for (j = 0; j < en.length; j++) {
+                var ch = en[j];
+                if (!(ch >= 0 && ch < 16)) continue;
+                var layer = ch >> 2;
+                var lane = ch & 3;
+                var tex = j >> 2;
+                var row = j & 3;
+                if (tex >= T) continue;
+                gather[tex][layer][lane * 4 + row] = 1;
+                scatter[layer][tex][row * 4 + lane] = 1;
+            }
+            return { gather: gather, scatter: scatter };
+        }
+
+        // ---- Internal: lazy 1x1 zero texture (absent pass-one / select slots) ----
+        // Absent layer slots bind this instead of a raw layer FBO whose stale
+        // contents could leak (A6'). Restores the active unit's binding.
+        _ensurePicassoZeroTex() {
+            var gl = this._gl;
+            if (!gl) return null;
+            if (this._picassoZeroTex) return this._picassoZeroTex;
+            var prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D);
+            var tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.bindTexture(gl.TEXTURE_2D, prevTex);
+            this._picassoZeroTex = tex;
+            return tex;
+        }
+
+        // ---- Internal: bind all four Pass-1 layer units (Mode 2 / Linear-off) ----
+        // u = 0..3: a PRESENT layer (activeLayers[u]) binds its PICASSO Out
+        // texture when useOut, else its raw layer FBO texture; an ABSENT slot
+        // binds the 1x1 zero texture. Returns false when useOut and a present
+        // layer has no Out texture (the caller treats that as a stage failure;
+        // the raw texture is bound meanwhile so the GL state stays valid).
+        _bindPassOneUnits(activeLayers, useOut) {
+            var gl = this._gl;
+            if (!gl) return false;
+            var zero = this._ensurePicassoZeroTex();
+            var complete = true;
+            for (var u = 0; u < 4; u++) {
+                var present = !!(activeLayers && activeLayers[u]);
+                var tex = null;
+                if (present && useOut) {
+                    tex = this._picassoTex_Out[u] || null;
+                    if (!tex) complete = false;
+                }
+                if (!tex) tex = present ? (this._layerFBOTextures[u] || zero) : zero;
+                gl.activeTexture(gl.TEXTURE0 + u);
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+            }
+            return complete;
+        }
+
+        // ---- Internal: Pass-1 units when PICASSO is engaged but its Mode-3 route
+        //      is unavailable this frame (R6). Mirrors the Mode-1 swap in draw(),
+        //      which is gated on !_picassoActive and so never runs here: unit 0 =
+        //      Linear outputs 0..3, unit 1 = outputs 4..7 when M > 4, the rest the
+        //      raw layer textures (zero texture for absent slots). ----
+        _bindLinearOutputsForPassOne(activeLayers) {
+            var gl = this._gl;
+            if (!gl) return;
+            var zero = this._ensurePicassoZeroTex();
+            for (var u = 0; u < 4; u++) {
+                var tex;
+                if (u === 0) {
+                    tex = this._linearFBOTextures[0] || zero;
+                } else if (u === 1 && this._numOutputs > 4) {
+                    tex = this._linearFBOTextures[1] || zero;
+                } else {
+                    tex = (activeLayers && activeLayers[u]) ? (this._layerFBOTextures[u] || zero) : zero;
+                }
+                gl.activeTexture(gl.TEXTURE0 + u);
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+            }
+        }
+
+        // ---- Internal: does the Mode-3 chain have every target it writes/reads? ----
+        // The frozen kernel returns true even when it skipped every layer, so the
+        // write preconditions are checked here (A9'): N<=4 needs layer 0 present
+        // with its raw and Out targets plus Linear output 0; N>4 needs both Linear
+        // output texels (else the wide kernel silently reads raw layers) and Out2.
+        _picassoChainOutputsReady(activeLayers) {
+            if (!this._linearFBOTextures[0]) return false;
+            if (this._picassoN > 4) {
+                return !!(this._linearFBOTextures[1] && this._picassoOut2 &&
+                          this._picassoOut2[0] && this._picassoOut2[1]);
+            }
+            return !!(activeLayers && activeLayers[0] && this._layerFBOTextures[0] &&
+                      this._picassoFBO_Out[0] && this._picassoTex_Out[0] &&
+                      this._picassoFBO_A && this._picassoFBO_B);
+        }
+
+        // ---- Internal: deferred redraw for the stale-Linear retry (R5) ----
+        // A forceRedraw() issued inside draw() is lost (OSD clears forceRedraw
+        // and recomputes needsDraw right after drawer.draw), so kick the next
+        // frame from a rAF/timeout instead. Bounded to 60 consecutive frames,
+        // then one warning; re-armed by the next state change.
+        _scheduleLinearRetry() {
+            if (this._linearRetryFrames >= 60) {
+                if (!this._linearRetryWarned) {
+                    this._linearRetryWarned = true;
+                    $.console.warn('[HyperBlendWebGLDrawer] Linear output still not produced after 60 retry frames; Mode-3 PICASSO waits for the next state change.');
+                }
+                return;
+            }
+            this._linearRetryFrames++;
+            var self = this;
+            var kick = function () {
+                if (!self._contextLost && self.viewer && typeof self.viewer.forceRedraw === 'function') {
+                    self.viewer.forceRedraw();
+                }
+            };
+            if (typeof window.requestAnimationFrame === 'function') {
+                window.requestAnimationFrame(kick);
+            } else {
+                setTimeout(kick, 16);
+            }
+        }
+
+        // ---- Internal: edge-triggered stage-failure report (E17 / R2) ----
+        // Calls the optional host callback once per failure transition, never on
+        // context loss (draw() returns before the stage while the context is lost).
+        // kind: 'alloc' | 'unsupported' | 'kernel', plus 'orphan' when a Mode-3
+        // matrix lost its Linear stage (C3 — the host ends the engagement).
+        _reportPicassoFailure(kind) {
+            if (!kind || kind === this._picassoFailKind) return;
+            this._picassoFailKind = kind;
+            if (kind === 'alloc' || kind === 'unsupported') {
+                $.console.warn('[HyperBlendWebGLDrawer] PICASSO resources unavailable (' + kind + ') — skipping kernel.');
+            }
+            if (typeof this._onPicassoStateChange === 'function') {
+                try {
+                    this._onPicassoStateChange(kind);
+                } catch (e) {
+                    $.console.error('[HyperBlendWebGLDrawer] _onPicassoStateChange threw:', e);
+                }
+            }
+        }
+
+        // ---- Internal: the single PICASSO failure exit (A7') ----
+        // Default framebuffer, canvas viewport, valid non-target textures on all
+        // four Pass-1 units, stage unready and unpublished. The chain route falls
+        // back to the Linear output (R6) rather than raw lanes, which mean nothing
+        // in Mode 3.
+        _picassoStageFailed(activeLayers, route, kind) {
+            var gl = this._gl;
+            if (gl) {
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+            }
+            if (route === 'chain' && this._unmixEnabled) {
+                this._bindLinearOutputsForPassOne(activeLayers);
+            } else {
+                this._bindPassOneUnits(activeLayers, false);
+            }
+            this._picassoOutputReady = false;
+            this._picassoGatherKey = null;
+            this._picassoChainLinKey = null;
+            this._reportPicassoFailure(kind);
+        }
+
+        // ---- Internal: one PICASSO recompute attempt (ensure -> run) ----
+        // Wraps ensure, gather, kernel and scatter (std) or the chained kernel in
+        // one failure exit. A throw is caught and logged, not rethrown: an
+        // exception escaping draw() ends OSD's render loop (updateMulti only
+        // reschedules after updateOnce returns). The next draw retries: any redraw
+        // (pan, zoom, a config change) re-enters this stage while the output is
+        // not ready. No retry is self-scheduled for a failure kept engaged.
+        _runPicassoStage(activeLayers, route, key, w, h) {
+            this._picassoOutputReady = false;
+            this._picassoGatherKey = null;
+            var ran = false;
+            var fail = null;
+            try {
+                if (!this._ensurePicassoResources(w, h)) {
+                    fail = (this._picassoSupported === false) ? 'unsupported' : 'alloc';
+                } else if (route === 'std') {
+                    var sr = this._runPicassoStandalone(activeLayers);
+                    ran = sr === true;
+                    // A missing Mode-2 target is a resource failure ('alloc', the
+                    // host ends the engagement); a false from the kernel is 'kernel'.
+                    if (!ran) fail = (sr === 'alloc') ? 'alloc' : 'kernel';
+                } else if (!this._picassoChainOutputsReady(activeLayers)) {
+                    fail = 'alloc';
+                } else {
+                    ran = this._runPicassoKernel(activeLayers) === true;
+                    if (!ran) fail = 'kernel';
+                }
+            } catch (e) {
+                ran = false;
+                fail = 'kernel';
+                $.console.error('[HyperBlendWebGLDrawer] PICASSO stage threw; showing the unprocessed input this frame:', e);
+            }
+            if (!ran) {
+                this._picassoStageFailed(activeLayers, route, fail || 'kernel');
+                return false;
+            }
+            this._picassoOutputReady = true;
+            this._picassoGatherKey = key;
+            this._picassoChainLinKey = (route === 'chain') ? this._linearProducedKey : null;
+            this._picassoFailKind = null;
+            return true;
+        }
+
+        // ---- Internal: lazily link the select program and size the 2 Sel targets ----
+        // Sel = 2 uint8 NEAREST {fbo, tex} pairs at the PICASSO FBO size:
+        //   N<=4: Sel[0] = gathered input, Sel[1] = kernel output (scatter source).
+        //   N>4 : Sel[0], Sel[1] = the two gathered input texels (output -> Out2).
+        // Saves/restores TEXTURE_BINDING_2D (active unit) and FRAMEBUFFER_BINDING.
+        _ensurePicassoSelect(w, h) {
+            var gl = this._gl;
+            if (!gl || w <= 0 || h <= 0) return false;
+            if (!this._picassoSelectProgram) {
+                var vs = this._compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
+                var fs = this._compileShader(gl, gl.FRAGMENT_SHADER, PICASSO_SELECT_SRC);
+                if (!vs || !fs) {
+                    if (vs) gl.deleteShader(vs);
+                    if (fs) gl.deleteShader(fs);
+                    $.console.error('[HyperBlendWebGLDrawer] PICASSO select shader compilation failed');
+                    return false;
+                }
+                var prog = gl.createProgram();
+                gl.attachShader(prog, vs);
+                gl.attachShader(prog, fs);
+                gl.linkProgram(prog);
+                gl.deleteShader(vs);
+                gl.deleteShader(fs);
+                if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+                    $.console.error('[HyperBlendWebGLDrawer] PICASSO select program link failed:', gl.getProgramInfoLog(prog));
+                    gl.deleteProgram(prog);
+                    return false;
+                }
+                var info = {
+                    program: prog,
+                    uniforms: {
+                        uS: [gl.getUniformLocation(prog, 'uS0'), gl.getUniformLocation(prog, 'uS1'),
+                             gl.getUniformLocation(prog, 'uS2'), gl.getUniformLocation(prog, 'uS3')],
+                        uG: [gl.getUniformLocation(prog, 'uG0'), gl.getUniformLocation(prog, 'uG1'),
+                             gl.getUniformLocation(prog, 'uG2'), gl.getUniformLocation(prog, 'uG3')]
+                    },
+                    attribs: {
+                        aPosition: gl.getAttribLocation(prog, 'aPosition'),
+                        aTexCoord: gl.getAttribLocation(prog, 'aTexCoord')
+                    }
+                };
+                // Static sampler bindings: uS0..3 -> units 0..3.
+                gl.useProgram(prog);
+                for (var su = 0; su < 4; su++) gl.uniform1i(info.uniforms.uS[su], su);
+                this._picassoSelectProgram = prog;
+                this._picassoSelectInfo = info;
+            }
+            if (this._picassoSel && this._picassoSelW === w && this._picassoSelH === h) return true;
+            var prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D);
+            var prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+            this._freePicassoSel();
+            var created = { textures: [], framebuffers: [] };
+            var a = this._allocTexelFBO(created, w, h, gl.UNSIGNED_BYTE, gl.NEAREST);
+            var b = this._allocTexelFBO(created, w, h, gl.UNSIGNED_BYTE, gl.NEAREST);
+            var ok = a.ok && b.ok;
+            if (ok) {
+                this._picassoSel = [{ fbo: a.fbo, tex: a.tex }, { fbo: b.fbo, tex: b.tex }];
+                this._picassoSelW = w;
+                this._picassoSelH = h;
+            } else {
+                for (var fi = 0; fi < created.framebuffers.length; fi++) gl.deleteFramebuffer(created.framebuffers[fi]);
+                for (var ti = 0; ti < created.textures.length; ti++) gl.deleteTexture(created.textures[ti]);
+                $.console.error('[HyperBlendWebGLDrawer] PICASSO select targets incomplete — Mode-2 PICASSO will not run.');
+            }
+            gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+            gl.bindTexture(gl.TEXTURE_2D, prevTex);
+            return ok;
+        }
+
+        // ---- Internal: delete the 2 Sel pairs (program kept) ----
+        _freePicassoSel() {
+            var gl = this._gl;
+            if (gl && this._picassoSel) {
+                for (var i = 0; i < this._picassoSel.length; i++) {
+                    if (this._picassoSel[i].fbo) gl.deleteFramebuffer(this._picassoSel[i].fbo);
+                    if (this._picassoSel[i].tex) gl.deleteTexture(this._picassoSel[i].tex);
+                }
+            }
+            this._picassoSel = null;
+            this._picassoSelW = 0;
+            this._picassoSelH = 0;
+        }
+
+        // ---- Internal: one select pass: dst = sum_k mats[k] * texel(srcTexes[k]) ----
+        // Binds all four units on every call. Callers guarantee no source is
+        // the destination's texture (A13'); absent sources are the zero texture
+        // with an all-zero matrix.
+        _picassoSelectPass(srcTexes, mats, dstFbo, w, h) {
+            var gl = this._gl;
+            var info = this._picassoSelectInfo;
+            gl.useProgram(info.program);
+            gl.bindBuffer(gl.ARRAY_BUFFER, this._posBuffer);
+            gl.enableVertexAttribArray(info.attribs.aPosition);
+            gl.vertexAttribPointer(info.attribs.aPosition, 2, gl.FLOAT, false, 0, 0);
+            gl.bindBuffer(gl.ARRAY_BUFFER, this._texBufferFBO);
+            gl.enableVertexAttribArray(info.attribs.aTexCoord);
+            gl.vertexAttribPointer(info.attribs.aTexCoord, 2, gl.FLOAT, false, 0, 0);
+            for (var k = 0; k < 4; k++) {
+                gl.activeTexture(gl.TEXTURE0 + k);
+                gl.bindTexture(gl.TEXTURE_2D, srcTexes[k]);
+                gl.uniformMatrix4fv(info.uniforms.uG[k], false, mats[k]);
+            }
+            gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo);
+            gl.viewport(0, 0, w, h);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            if (window.__hyperBenchEnabled) __bench.picassoPassCount++;
+        }
+
+        // ---- Internal: Mode-2 gather -> frozen kernel -> scatter ----
+        // Returns true only when the whole pipeline ran and every present
+        // layer's Out[l] was written. Never publishes _picassoGatherKey (draw()
+        // owns publication). Returns 'alloc' when a target or program it needs is
+        // missing, false when the kernel itself declined. On either, or on a
+        // throw, the caller runs the A7' failure exit.
+        _runPicassoStandalone(activeLayers) {
+            var gl = this._gl;
+            if (!gl) return false;
+            if (!this._picassoFBOsAllocated || !this._picassoProgram || !this._picassoKernelCastProgram) return 'alloc';
+            var N = this._picassoN;
+            if (N > 4) {
+                if (!this._picassoOut2 || !this._picassoOut2[0] || !this._picassoOut2[1]) return 'alloc';
+            } else if (!this._picassoFBO_A || !this._picassoFBO_B || !this._picassoTransposed || this._picassoK <= 0) {
+                // The frozen kernel would silently skip its only layer and still return true.
+                return 'alloc';
+            }
+            var w = this._picassoFBOWidth;
+            var h = this._picassoFBOHeight;
+            if (!this._ensurePicassoSelect(w, h)) return 'alloc';
+            var zero = this._ensurePicassoZeroTex();
+            if (!zero) return 'alloc';
+            // Every present layer needs its Out target before anything is written.
+            var nL0 = Math.min(activeLayers.length, 4);
+            for (var ol = 0; ol < nL0; ol++) {
+                if (activeLayers[ol] && (ol >= this._picassoFBO_Out.length || !this._picassoFBO_Out[ol] || !this._picassoTex_Out[ol])) {
+                    return 'alloc';  // A6': a present layer without an Out target
+                }
+            }
+
+            var mask = this._picassoEnabledMask();
+            var en = [];
+            for (var i = 0; i < 16; i++) if ((mask >> i) & 1) en.push(i);
+            if (en.length !== N && mask !== this._picassoMaskWarned) {
+                this._picassoMaskWarned = mask;
+                $.console.warn('[HyperBlendWebGLDrawer] PICASSO: ' + N + ' matrix channels vs ' + en.length +
+                    ' enabled channels; using the first ' + N + ' enabled, missing inputs = 0.');
+            }
+            var sel = this._picassoLaneSelect(en, N);
+            var Z = new Float32Array(16);
+            var sel0 = this._picassoSel[0];
+            var sel1 = this._picassoSel[1];
+
+            // GATHER: units 0..3 = the raw layer textures (zero texture + zero
+            // matrix for absent layers); targets are Sel textures, never sampled here.
+            var srcs = [];
+            var present = [];
+            for (var l = 0; l < 4; l++) {
+                present[l] = !!(activeLayers[l] && this._layerFBOTextures[l]);
+                srcs[l] = present[l] ? this._layerFBOTextures[l] : zero;
+            }
+            for (var t = 0; t < sel.gather.length; t++) {
+                var g = sel.gather[t];
+                this._picassoSelectPass(srcs,
+                    [present[0] ? g[0] : Z, present[1] ? g[1] : Z, present[2] ? g[2] : Z, present[3] ? g[3] : Z],
+                    this._picassoSel[t].fbo, w, h);
+            }
+
+            // KERNEL (unchanged frozen code).
+            var ran;
+            var stage;
+            if (N > 4) {
+                ran = this._runPicassoKernelWide(activeLayers, sel0.tex, sel1.tex);
+                stage = [this._picassoOut2[0].tex, this._picassoOut2[1].tex];
+            } else {
+                // Present the gathered texel as the kernel's only layer: input
+                // Sel[0], output Sel[1]. Restored by reference in finally.
+                var savedTex = this._layerFBOTextures;
+                var savedOut = this._picassoFBO_Out;
+                this._layerFBOTextures = [sel0.tex];
+                this._picassoFBO_Out = [sel1.fbo];
+                try {
+                    ran = this._runPicassoKernel([true]);
+                } finally {
+                    this._layerFBOTextures = savedTex;
+                    this._picassoFBO_Out = savedOut;
+                }
+                stage = [sel1.tex];
+            }
+            if (!ran) return false;
+
+            // SCATTER: output lane j -> lane en[j] of layer en[j]>>2; lanes of
+            // non-enabled channels are written 0. Units 0..3 are rebound here
+            // (the kernel tail bound a real Out texture to unit 0).
+            var s1 = stage.length > 1 ? stage[1] : zero;
+            var nL = Math.min(activeLayers.length, 4);
+            for (var sl = 0; sl < nL; sl++) {
+                if (!activeLayers[sl]) continue;
+                if (sl >= this._picassoFBO_Out.length || !this._picassoFBO_Out[sl] || !this._picassoTex_Out[sl]) {
+                    return 'alloc';  // checked above; kept so a mid-run loss still fails
+                }
+                var sc = sel.scatter[sl];
+                this._picassoSelectPass([stage[0], s1, zero, zero],
+                    [sc[0], stage.length > 1 ? sc[1] : Z, Z, Z],
+                    this._picassoFBO_Out[sl], w, h);
+            }
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+            return this._bindPassOneUnits(activeLayers, true);
         }
 
         // ---- Internal: pad a native N×N (N≤4) row-major matrix into the 4×4
@@ -3818,7 +4474,8 @@
         // =====================================================================
         //  LINEAR PRE-BLEND STAGE
         //  _chainAllowed         — Mode 3 dim-contract predicate (used by
-        //                          _runPicassoKernel for source-tex selection).
+        //                          _runPicassoKernel / _runPicassoKernelWide for
+        //                          source-tex selection and by draw()'s route).
         //  _ensureLinearResources — lazy-allocates programs + FBOs.
         //  _buildLinearProgram    — compile/link one specialized variant.
         //  _initLinearProgram     — build variant A (outputs 0..3).
@@ -3832,7 +4489,9 @@
          * Mode 3 chain-allowed predicate.
          * Returns true iff Linear→PICASSO chain may execute on the next draw.
          *
-         * Consumers: _runPicassoKernel's initial source-tex switch.
+         * Consumers: _runPicassoKernel's initial source-tex switch,
+         * _runPicassoKernelWide's input-texel selection, draw()'s PICASSO route
+         * ('chain' vs null), getPicassoConfig's mode label and self-checks 6/7.
          * Also: throw text + self-check 6 rephrasing, HTML status
          * branches. Document inline so a future reader can find the contract.
          *
@@ -3993,9 +4652,10 @@
 
         // ---- Internal: (re)allocate the two RGBA8 Linear pre-blend FBOs ----
         // Two FBOs cover M ≤ 8: each carries 4 output components. For M ≤ 4
-        // only [0] is used; [1] still gets allocated so the resize bookkeeping
-        // stays simple. Cost is two RGBA8 textures at canvas size (~16 MB
-        // total at 2048×2048) — negligible next to the existing layer FBOs.
+        // only [0] is allocated — [1] is deleted (and stays null) until a
+        // later M > 4 regrows it. Each is an RGBA8 texture at canvas size
+        // (16 MiB at 2048×2048; ~32 MiB with both) — small next to the
+        // existing layer FBOs.
         _resizeLinearFBOs(w, h) {
             var gl = this._gl;
             if (!gl) return;
@@ -4085,6 +4745,7 @@
             this._linearFBOWidth_pre = 0;
             this._linearFBOHeight_pre = 0;
             this._linearOutputReady = false;
+            this._linearProducedKey = null;
         }
 
         // ---- Internal: run the Linear pre-blend matrix multiply ----
@@ -4148,7 +4809,9 @@
             if (this._numOutputs > 4 && !this._linearFBOs[1]) {
                 this._resizeLinearFBOs(w, h);
             }
+            var passBRan = false;
             if (this._numOutputs > 4 && this._linearFBOs[1] && this._linearProgramB) {
+                passBRan = true;
                 gl.useProgram(this._linearProgramB);
                 // Per-program attrib re-bind against variant B's locations.
                 var aPosB = this._linearAttribsB.aPosition;
@@ -4174,7 +4837,14 @@
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.viewport(0, 0, this.canvas.width, this.canvas.height);
 
-            this._linearOutputReady = true;
+            // R8: publish the production key only when EVERY required target was
+            // written (Pass A always; Pass B too when M > 4 — the guard above can
+            // skip it silently). draw() derives _linearOutputReady from the key.
+            var complete = this._numOutputs <= 4 || passBRan;
+            if (complete) {
+                this._linearProducedKey = this._rawFrameSeq + ':' + this._unmixMatrixVersion + ':' + this._numOutputs;
+            }
+            this._linearOutputReady = complete;
         }
 
         // =====================================================================
@@ -4448,8 +5118,9 @@
             gl.bindTexture(gl.TEXTURE_2D, null);
 
             // ---- FBO2 for denoise intermediate render target (Option B Pass 2) ----
-            // Mirrors _fbo exactly; only allocated/used when denoise + Beer's law
-            // are both active (denoise renders into _fbo2, Beer's law reads it).
+            // Mirrors _fbo. The handles are created here unconditionally, at 1x1;
+            // _resizeFBO2 grows the storage only when denoise + Beer's law are both
+            // active (denoise renders into _fbo2, Beer's law reads it).
             this._fbo2 = gl.createFramebuffer();
             this._fbo2Texture = gl.createTexture();
             gl.bindTexture(gl.TEXTURE_2D, this._fbo2Texture);
@@ -4473,8 +5144,9 @@
         // =====================================================================
         //  INTERNAL HELPERS
         //  _compileShader        — compile a single GLSL shader, return handle or null
-        //  _getActiveLayers      — resolve the 4 TiledImage layers for the current
-        //                          z-level from window.allLayers or the draw call
+        //  _getActiveLayers      — resolve the window.imagesPerZ (1..4, default 4)
+        //                          TiledImage layers for the current z-level from
+        //                          window.allLayers or the draw call
         //  _resizeLayerFBOs      — resize per-layer FBO textures to match canvas
         //  _compositeTilesToFBO  — blit tiles for one TiledImage into its FBO
         //                          (bypasses 2D canvas premultiplied alpha)
@@ -4542,8 +5214,10 @@
             gl.bindTexture(gl.TEXTURE_2D, prevTex === tex ? null : prevTex);
         }
 
-        // ---- guided stage free (7 unique pairs; meanA/meanB are
-        // aliases of meanII/sq — same objects, already freed via the unique names) ----
+        // ---- guided stage free: the 7 names below cover all 4 pool slots (sq/a
+        // share slot 0, ping1/ping2 slot 1, meanI is slot 2, meanII/b slot 3), so
+        // aliased slots are shrunk twice (harmless). meanA/meanB (slots 0/3) are
+        // left out of the list — their slots are already covered. ----
         _freeGuidedStageStorage() {
             var gl = this._gl;
             if (!gl) return;
