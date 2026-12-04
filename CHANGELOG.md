@@ -6,6 +6,13 @@ All notable changes to hyperOpenSeadragon. Versions are tagged on GitHub.
 
 - JOSS paper: shortened to the 1750-word limit, and notes that a dataset can be hosted on a private network.
 - README: how to share a dataset privately over a Tailscale tailnet.
+- PICASSO without Linear Unmixing applies the matrix to the enabled channels, in channel order, instead of to the first channels of each image (#26). While PICASSO is engaged or a matrix is being generated, the channel list is locked; hue and gain stay editable.
+- Saved PICASSO files record the channels they were made for (`ch=3,7,11,15`, or `ch=linear` for a matrix made on Linear outputs). Loading one onto different channels shows a warning, and Apply refuses it.
+- PICASSO matrix editor: Apply and Save keep every coefficient at full precision; before, they rounded each value to the three decimals the table shows.
+- Closing the Linear Unmixing panel no longer switches off a PICASSO that runs without Linear.
+- A long optimizer step on a large view no longer trips the 45 s no-progress timeout.
+- If the Linear Unmixing shader cannot be built, Apply reports it instead of showing a false ENGAGED.
+- PICASSO: a loaded `ch=linear` file asks to save its Linear matrix too, and the "Reloading…" status clears.
 
 ## v3.7.3 — 2026-11-09
 
