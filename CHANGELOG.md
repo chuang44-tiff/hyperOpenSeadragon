@@ -2,7 +2,7 @@
 
 All notable changes to hyperOpenSeadragon. Versions are tagged on GitHub.
 
-## Unreleased
+## v3.7.4 — 2026-12-04
 
 - JOSS paper: shortened to the 1750-word limit, and notes that a dataset can be hosted on a private network.
 - README: how to share a dataset privately over a Tailscale tailnet.
