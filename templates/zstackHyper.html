@@ -1930,6 +1930,9 @@
 		window._hpSetGenerating = function (on) { window._hpGenerating = !!on; window._csRefreshLock(); };
 		// Internal selector rebuilds (defaults, All Channels, Linear restore) click items
 		// on the user's behalf; the flag exempts exactly these clicks from the lock.
+		// Host-internal selector click, exempt from the channel lock. Callers must leave the
+		// enabled mask as it was when the lock can be on (restore a row, rebuild the list):
+		// a mask change here would bypass the lock.
 		function _csInternalClick($el) {
 			var prev = window.__csInternalRebuild;
 			window.__csInternalRebuild = true;
@@ -3083,7 +3086,9 @@
 				if (isNaN(val)) val = 0;
 				if (_picassoCurrentMp && _picassoCurrentMp.P && _picassoCurrentMp.P[k]) {
 					var N = _picassoCurrentMp.N;
-					if (val !== _picassoCurrentMp.P[k][r * N + c]) {
+					var cur = _picassoCurrentMp.P[k][r * N + c];
+					// Float32 storage: retyping 0.1 over a stored Float32(0.1) is no change.
+					if (val !== cur && Math.fround(val) !== cur) {
 						_picassoCurrentMp.P[k][r * N + c] = val;
 						_markPicassoDirty();
 					}
