@@ -195,7 +195,7 @@ To generate a PICASSO matrix from your data, you can generate it directly in the
 
 - `N` — matrix size (2–8). When chaining with Linear Unmixing, `N` must equal Linear's output count `M`.
 - `K` — number of blocks in the file (1–10). The viewer uses the first block only; the panel shows a single N×N matrix.
-- Optional header keys: `gamma=…`, `source=…`, `kind=…`.
+- Optional header keys: `gamma=…`, `source=…`, `kind=…`, `ch=…`. **Save** writes `ch=` with the channels the matrix was made for (`ch=3,7,11,15`, or `ch=linear` for a matrix made on Linear outputs); if the live channels differ, the panel warns and **Apply** refuses the matrix.
 
 **Load a matrix two ways:**
 
@@ -203,6 +203,8 @@ To generate a PICASSO matrix from your data, you can generate it directly in the
 2. **Manual** — toggle the **PICASSO** checkbox in the Post-Processing section to open the panel, click **Load**, pick your `.txt` file, then click **Apply**.
 
 The Apply button is an engagement toggle (same UX as Linear — label flips to **ENGAGED ✓**, a green **ENGAGED** badge appears in the panel header, click again to disengage). Reload is locked while engaged.
+
+**Standalone (Linear off):** the matrix applies to the enabled channels in channel order, so enable exactly `N` channels before **Apply**. While PICASSO is engaged or **Generate from current view** is running, the channel list is locked; hue and gain stay editable.
 
 **Chaining with Linear (Mode 3):** enable Linear first, set its output count `M` to match the PICASSO matrix's `N`, click Linear → Apply, then PICASSO → Apply. The Linear panel locks while PICASSO is engaged so the chain dimensions stay consistent.
 
