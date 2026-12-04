@@ -4,7 +4,10 @@
  * Clean-room paintbrush-annotation overlay for OpenSeadragon 6.0.2.
  * Reads ONLY the OSD public API: viewer.canvas, viewer.world (add-item/remove-item,
  * getItemAt/getItemCount), viewer events (update-viewport/animation/resize),
- * viewer.forceRedraw, and TiledImage.imageToViewerElementCoordinates.
+ * viewer.forceRedraw, viewer.viewport (getFlip; panBy, deltaPointsFromPixels and
+ * applyConstraints for the pan-while-annotating drag), OpenSeadragon.Point, and
+ * TiledImage (source.dimensions, imageToViewerElementCoordinates,
+ * viewerElementToImageCoordinates).
  *
  * NO dependency on hyperOSD globals, the NIST filter bundle, or hyperblend-webgl.js.
  *
@@ -136,8 +139,10 @@
         var _dragVert = null;          // null | {poly, idx, pts, downCss, moved} — pts is a WORKING COPY (no mask
                                        // write); downCss/moved: press deadzone (CSS press origin + sticky crossed flag)
         var _selVert = null;           // null | {polyId, idx} — the SELECTED anchor (yellow highlight +
-                                       // Backspace target). polyId makes stale values inert: an id mismatch means
-                                       // nothing highlights and nothing removes — never the wrong anchor destroyed.
+                                       // Backspace target). polyId makes a stale value inert for REMOVAL: Backspace
+                                       // removes only on an id match — never the wrong anchor destroyed. The
+                                       // highlight in _render tests idx only, so it relies on every _selPoly
+                                       // change also nulling _selVert.
         var _polyScratch = null, _psctx = null;   // reusable full-mask binary scratch (silhouette-clipped erase)
         // ---- Alt-hold temporary-eraser latch. Non-null ⇔ an Alt hold is latched and the
         // saved tool must be restored on keyup / window blur. Under the mode split the latch can
@@ -148,7 +153,8 @@
 
         // ---- eraser-protection cache + null-op suppression flag ----
         // _protectRows: row y -> flat MERGED half-open [x0,x1) interval pairs covering the
-        // pixels of ANY committed polygon on that row, EVERY class. Rebuilt LAZILY in
+        // pixels of every committed NON-traced polygon OF THE ACTIVE CLASS on that row
+        // (see _protectRebuild). Rebuilt LAZILY in
         // _protectFilter whenever the derived signature (M1) differs — no mutation site is
         // ever asked to remember to invalidate it, including in-place rec.pts writes and a
         // mask resize. An open draft contributes nothing (it has written no pixels).
@@ -1407,9 +1413,9 @@
         // whose bbox meets a `traced` record of the ACTIVE class re-derives that neighbourhood's
         // traced records from the LIVE plane and returns the swap for the stroke's OWN history
         // entry. It writes no plane, schedules no render, mints no record for a hand-drawn one and
-        // never touches a hand-drawn record object. The predicate is bbox-only and allocates
-        // NOTHING before its last check: a null return leaves _polys, _retraceStats and the
-        // entry exactly as they were.
+        // never touches a hand-drawn record object. The predicate is bbox-only: before its last
+        // check it does no readback and allocates only the transient _recBBox objects, so a null
+        // return leaves _polys, _retraceStats and the entry exactly as they were.
         function _retraceStroke(cid, x, y, w, h) {
             var t0 = _traceNow();                                // discarded on a null return; lets `ms` be end-to-end
             var se = _silh[cid];
@@ -1427,7 +1433,7 @@
                 if (!(b.x1 >= b.x0 && b.y1 >= b.y0)) { continue; }          // degenerate guard
                 if (b.x0 - 1 <= sx1 && sx0 <= b.x1 + 1 && b.y0 - 1 <= sy1 && sy0 <= b.y1 + 1) { met = true; break; }
             }
-            if (!met) { return null; }                           // E11 — before any readback or allocation
+            if (!met) { return null; }                           // E11 — before any readback or crop allocation
             // ---- the crop — PULL-AND-GROW. C starts as clamp(dilate(S, 1)) (the dilation
             // at a plane corner yields -1). Each pass pulls every traced record of `cid` whose
             // clamped dilated bbox meets C and unions that bbox in (L1: the 1-px margin keeps a
@@ -1661,9 +1667,9 @@
         // _stampDisc stays byte-identical (frozen); this reuses the same non-frozen _fillRuns helper.
         function _polyCommit(runs, cid) {
             if (!runs || runs.length === 0) { return; }       // makes the _maskDirty gate explicit
-            // `cid` is OPTIONAL — every original caller passes one argument and behaves as
-            // before (class taken at CLOSE time); _reshapeCommit passes the RECORD's classId so a
-            // reshape always writes the polygon's own class, never the active one.
+            // `cid` is OPTIONAL — _closeDraft passes one argument (class taken at CLOSE time);
+            // _reshapeCommit passes the RECORD's classId so a reshape always writes the polygon's
+            // own class, never the active one; _traceClass passes the class being traced.
             var id = (typeof cid === 'number') ? cid : _activeClassId;
             // (b) add these pixels to the class silhouette (null-guarded). No indexed
             // _mask write and no exclusivity punch — classes may overlap freely.
@@ -1738,8 +1744,9 @@
             _polyLastClick = null; _polyDownCss = null; _polyLastCss = null; _polyCurMask = null;
         }
 
-        // Closes the open draft: rasterize + commit as ONE undo entry. Returns true iff pixels
-        // were written. Degeneracy is simply "zero runs" — there is no min-area epsilon.
+        // Closes the open draft: rasterize + commit as ONE undo entry. Returns true iff the
+        // polygon was committed (non-empty runs; the plane write inside _polyCommit is still
+        // skipped if _ensureSilh fails). Degeneracy is simply "zero runs" — there is no min-area epsilon.
         function _closeDraft() {
             var d = _polyDraft;
             _dropDraft();                                    // draft nulled FIRST (re-entrancy safety)
@@ -1919,7 +1926,8 @@
             _fireHistory();
         }
 
-        // `tag` is OPTIONAL — {polyId, classId, ptsBefore, ptsAfter}. There is no `kind`
+        // `tag` is OPTIONAL — a polygon edit {polyId, classId, ptsBefore, ptsAfter, holes?,
+        // traced?} or a class trace swap {polys: {classId, before, after}}. There is no `kind`
         // discriminator and no second restore path: every entry still carries a raster bbox;
         // the vertex fields are a FIXUP applied after the raster restore (see _applyPolyFixup).
         // The raster payload is `planes: [{sid, before, after}]` — ONE entry
@@ -2096,7 +2104,7 @@
             _render();
         }
 
-        // While a draft is open, undo()/redo() early-return (:1099, :1114) —
+        // While a draft is open, undo()/redo() early-return (their `_polyDraft || _dragVert` guards) —
         // reporting stack length here made the host Undo button render enabled and do
         // nothing. Gate on _polyDraft ONLY: a reshape drag holds pointer capture so
         // the button is unreachable mid-drag, and frozen _endStroke cannot guarantee an
@@ -3029,7 +3037,8 @@
             // loaded pixels carry NO vertices — the HOST re-populates them via loadPolygons().
             _activeClassId = _classes[0].id;
             _polys.length = 0; _selPoly = null; _dragVert = null; _selVert = null;
-            // (6) mark dirty (so isEmpty() goes false and Save works after a load) + FLUSH history
+            // (6) mark dirty only if at least one plane was loaded (then isEmpty() goes false and
+            // Save works; a load that wrote no plane leaves _maskDirty as it was) + FLUSH history
             if (loadedAny) { _maskDirty = true; }
             _undoStack.length = 0; _redoStack.length = 0; _fireHistory();
             _render();

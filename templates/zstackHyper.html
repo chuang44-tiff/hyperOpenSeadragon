@@ -305,13 +305,14 @@
 						</div>
 						<!-- Button row -->
 						<div class="unmix-btn-row">
-							<button id="picassoApply" class="pp-btn pp-btn-apply">Apply</button>
+							<button id="picassoApply" class="pp-btn pp-btn-apply" aria-describedby="picassoChanWarn">Apply</button>
 							<button id="picassoReload" class="pp-btn pp-btn-clear">Reload</button>
 							<label class="pp-btn pp-btn-clear" style="cursor:pointer; margin:0;">
 								Load<input type="file" id="picassoLoadFile" accept=".txt" style="display:none">
 							</label>
 							<button id="picassoSave" class="pp-btn pp-btn-clear">Save</button>
 						</div>
+						<div id="picassoChanWarn" class="pp-chan-warn" role="status" aria-live="polite" hidden></div>
 						<!-- Matrix editor zone: K stacked N×N tables -->
 						<div class="unmix-editor-zone" id="picassoEditorZone">
 							<div class="unmix-editor-header">
@@ -781,8 +782,8 @@
 					channels[i * 4 + c] = _hpBase64(plane);
 				}
 			}
-			// Step 4: enabledMask from the authoritative drawer config (enforces
-			// _lockedChannels — RGB alpha slots 3/7/11/15 return enabled:false).
+			// Step 4: enabledMask mirrors the drawer's enabled flags, the same
+			// predicate the GPU gather uses (_picassoEnabledMask).
 			var cfg = viewer.drawer.getChannelConfig();
 			var enabledMask = [];
 			for (var ei = 0; ei < 16; ei++) {
@@ -1480,7 +1481,7 @@
 				return { enabled: enabled, h: h, gain: gain };
 			}
 
-			// Write value to cached NIST spinner element and trigger change
+			// Write value to cached NIST spinner element, then push the drawer directly (no change event)
 			function writeNISTSpinner(prefix, internalIdx, value) {
 				var el = (prefix === 'h') ? _nistH[internalIdx] : (prefix === 'g') ? _nistG[internalIdx] : null;
 				if (el) {
@@ -1554,6 +1555,8 @@
 				'<span class="cs-ch-label">All Channels</span>';
 			$(allItem).on('click', function (e) {
 				e.stopPropagation();
+				// Selector lock (issue #26): refused while PICASSO is engaged or a Generate runs.
+				if (_csSelLockReason()) return;
 				var $items = $menu.find('.cs-dropdown-item').not('.cs-all-toggle');
 				var allChecked = $items.filter('.checked').length === $items.length;
 				window.__hyperBlendSuppressUpdates = true;
@@ -1561,7 +1564,7 @@
 					var $it = $(this);
 					var shouldCheck = !allChecked;
 					if ($it.hasClass('checked') !== shouldCheck) {
-						$it.trigger('click');
+						_csInternalClick($it);
 					}
 				});
 				$(allItem).toggleClass('checked', !allChecked);
@@ -1602,6 +1605,9 @@
 					'<span class="cs-ch-label">ch' + (visIdx + 1) + '</span>';
 
 				function toggleItem(e) {
+					// Selector lock (issue #26). Internal rebuilds set window.__csInternalRebuild
+					// (see _csInternalClick); every other click, key or trigger is refused.
+					if (!window.__csInternalRebuild && _csSelLockReason()) { e.stopPropagation(); return; }
 					e.stopPropagation();
 					var $this = $(item);
 					var nowChecked = !$this.hasClass('checked');
@@ -1662,8 +1668,9 @@
 			});
 
 			// Clear All button — uses same suppress pattern as All Channels toggle
-			// (lines 842-857): suppress → batch changes → unsuppress + single push
+			// (the allItem click handler above): suppress → batch changes → unsuppress + single push
 			$('#csBtnClear').on('click', function () {
+				if (_csSelLockReason()) return;
 				window.__hyperBlendSuppressUpdates = true;
 				$menu.find('.cs-dropdown-item.checked').not('.cs-all-toggle').each(function () {
 					var internalIdx = parseInt(this.dataset.idx);
@@ -1692,6 +1699,7 @@
 
 			updateCounts();
 			window._channelSelectorBuilt = true;
+			window._csRefreshLock();
 		}
 
 		function initBlendingLogic() {
@@ -1750,7 +1758,7 @@
 					// Toggle via channel selector dropdown (syncs both UI and NIST)
 					var $item = $('#csDropdownMenu .cs-dropdown-item[data-idx="' + idx + '"]');
 					if ($item.length && !$item.hasClass('checked')) {
-						$item.trigger('click');
+						_csInternalClick($item);
 					}
 				}
 			});
@@ -1766,7 +1774,7 @@
 					// Enable channel if not already on
 					var $item = $('#csDropdownMenu .cs-dropdown-item[data-idx="' + idx + '"]');
 					if ($item.length && !$item.hasClass('checked')) {
-						$item.trigger('click');
+						_csInternalClick($item);
 					}
 					if (_nistH[idx]) { _nistH[idx].value = hue; $(_nistH[idx]).trigger('change'); }
 					var $row = $('#csControlsZone .cs-channel-control[data-idx="' + idx + '"]');
@@ -1871,12 +1879,61 @@
 		}
 
 		function _setPicassoEngagedUI(on) {
+			// Engaged = drawer truth, read after the Apply call returned (issue #26, R2/E17).
+			// The frozen Apply calls this with true even when the drawer refused or the first
+			// FBO allocation failed, so recheck here and undo the success presentation.
+			if (on && !_picassoDrawerEngaged()) {
+				var _d = viewer && viewer.drawer;
+				if (_d && _d._picassoActive === true && typeof _d.updatePicassoConfig === 'function') {
+					try { _d.updatePicassoConfig({ active: false }); } catch (e) { /* drawer already off */ }
+				}
+				on = false;
+				$('#unmixPanel').removeClass('cs-panel-disabled');
+				$('#picassoStatus').text('Not engaged: PICASSO could not start on this GPU (see console)').css('color', '#c45050');
+			}
 			var $apply = $('#picassoApply');
 			$apply.text(on ? 'ENGAGED ✓' : 'Apply');
 			$apply.toggleClass('engaged', !!on);
 			// Reload is locked while engaged.
 			$('#picassoReload').prop('disabled', !!on);
 			_updatePicassoEngagedBadge(!!on);
+			// Bind the matrix's channel set (first Mode-2 engage) and lock the selector.
+			if (typeof window._picassoCommitEngage === 'function') window._picassoCommitEngage(!!on);
+			window._csRefreshLock();
+		}
+
+		// ---- Channel-selector lock (issue #26) ----
+		// Selector-only helpers. The lock is presentation (aria-disabled + title); the
+		// guards in toggleItem / All Channels / Clear All read live state.
+		function _picassoDrawerEngaged() {
+			var d = viewer && viewer.drawer;
+			return !!(d && d._picassoActive === true && d._picassoSupported !== false && d._picassoFBOsAllocated === true);
+		}
+		function _picassoEnabledIdx() {
+			var c = (viewer && viewer.drawer && viewer.drawer.getChannelConfig) ? viewer.drawer.getChannelConfig() : [];
+			var r = [];
+			for (var i = 0; i < 16; i++) if (c[i] && c[i].enabled) r.push(i);
+			return r;
+		}
+		function _csSelLockReason() {
+			if (window._hpGenerating === true) return 'Channel selection is locked while a PICASSO matrix is being generated.';
+			if (viewer && viewer.drawer && viewer.drawer._picassoActive === true) return 'Channel selection is locked while PICASSO is engaged. Turn PICASSO off to change channels.';
+			return '';
+		}
+		window._csRefreshLock = function () {
+			var why = _csSelLockReason();
+			$('#csDropdownMenu .cs-dropdown-item, #csBtnClear').each(function () {
+				if (why) { this.setAttribute('aria-disabled', 'true'); this.title = why; }
+				else { this.removeAttribute('aria-disabled'); this.removeAttribute('title'); }
+			});
+		};
+		window._hpSetGenerating = function (on) { window._hpGenerating = !!on; window._csRefreshLock(); };
+		// Internal selector rebuilds (defaults, All Channels, Linear restore) click items
+		// on the user's behalf; the flag exempts exactly these clicks from the lock.
+		function _csInternalClick($el) {
+			var prev = window.__csInternalRebuild;
+			window.__csInternalRebuild = true;
+			try { $el.trigger('click'); } finally { window.__csInternalRebuild = prev; }
 		}
 
 		/**
@@ -1925,7 +1982,13 @@
 		 *
 		 * It also binds the Post-Processing toggles and the native H&E / Trichrome stain
 		 * panels (#heStainPanel / #tcStainPanel), which push straight to the drawer.
-		 * Every binding is namespaced (.hyperblend / .stain) so re-hooking never doubles.
+		 * The hook can run more than once (a re-hook is exercised by the smoke suite).
+		 * Most bindings are namespaced (.hyperblend / .stain) and cleared with .off() first.
+		 * #unmixOutputCount, #unmixApply and #picassoApply are cleared by a plain .off() on
+		 * the line before they are bound. Other plain bindings (#unmixReload, #unmixZero,
+		 * #unmixLoadFile, #picassoReload, #picassoLoadFile, the Spectrum Inspector buttons)
+		 * still double on a re-hook; the shared load generation makes a doubled PICASSO
+		 * load land once.
 		 */
 		function _hookChannelUIForWebGL() {
 			if (!_nistUpdateFilters) {
@@ -1984,8 +2047,9 @@
 			});
 
 			// Denoise strength slider (→ ε). Request path (c). SLIDER EVENT CONTRACT: 'input'
-			// updates the readout span AND re-applies ε via setDenoiseConfig + forceRedraw on
-			// every move (uniform-only fast path, no full re-composite — acceptable).
+			// updates the readout span on every move, and re-applies ε via setDenoiseConfig +
+			// forceRedraw when guided is not known to be unsupported (_guidedSupported !== false;
+			// uniform-only fast path, no full re-composite — acceptable).
 			$('#denoiseStrength').off('input.hyperblend').on('input.hyperblend', function () {
 				var strength = parseInt(this.value, 10);
 				if (isNaN(strength)) { strength = 50; }
@@ -2418,6 +2482,8 @@
 				$('#unmixOutputCount').prop('disabled', !!on);
 				$('#unmixReload').prop('disabled', !!on);
 				_updateUnmixEngagedBadge(!!on);
+				// Linear on/off changes which PICASSO matrices fit (issue #26).
+				if (typeof window._picassoRefreshChanWarn === 'function') window._picassoRefreshChanWarn();
 			}
 
 			// _setPicassoEngagedUI / _updatePicassoEngagedBadge are defined at script
@@ -2427,12 +2493,16 @@
 			// ---- Disengage helpers (sole disengage code paths) ----
 			// _disengageLinear() — turn the Linear unmixing effect off, but preserve
 			// the matrix table contents. Mirrors the pre-refactor #unmixClear body.
-			// Caller is responsible for any PICASSO cascade — this helper does NOT
-			// disengage PICASSO. The Linear Apply guard already blocks Apply
-			// while PICASSO is engaged, so disengaging Linear while PICASSO is on is
-			// allowed only via the toggle path (which cascades) or from inside
-			// _disengagePicasso's caller.
+			// PICASSO cascade (issue #26, C3): a PICASSO engaged while Linear is on runs on
+			// the Linear outputs (Mode 3) and cannot outlive Linear, so this helper
+			// disengages PICASSO first. That covers every caller: the toggle, the Linear
+			// Apply click-to-disengage, keyboard activation, the last-row removal and the
+			// exported helper. A Mode-2 engagement (Linear off) runs on the raw channels
+			// and is left alone.
 			function _disengageLinear() {
+				if (viewer.drawer && viewer.drawer._picassoActive === true && viewer.drawer._unmixEnabled === true) {
+					_disengagePicasso();
+				}
 				window._unmixMatrix = null;
 				window._unmixingActive = false;
 				if (viewer.drawer && viewer.drawer.updateUnmixConfig) {
@@ -2449,7 +2519,7 @@
 				$('#unmixStatus').text('Effect cleared — matrix preserved').css('color', '#a09d95');
 				$('#unmixPinvTag').hide();
 				// Disengage path resets engagement UI (badge,
-				// Apply label, .engaged class, toggle checkbox sync, Zero lock) but
+				// Apply label, .engaged class, Zero/output-count/Reload locks; not the toggle checkbox) but
 				// LEAVES THE PANEL OPEN so the user can tweak numbers and re-Apply.
 				// Only the toggle-uncheck path hides the panel (user gesture = "close").
 				_setLinearEngagedUI(false);
@@ -2484,7 +2554,8 @@
 					$('#unmixPanel').show();
 					return;
 				}
-				if (viewer.drawer && viewer.drawer._picassoActive === true) {
+				// Mode 3 only (C3): closing the Linear panel leaves a Mode-2 PICASSO engaged.
+				if (viewer.drawer && viewer.drawer._picassoActive === true && viewer.drawer._unmixEnabled === true) {
 					_disengagePicasso();
 					$('#picassoPanel').hide();
 					$('#picassoToggle').prop('checked', false);
@@ -2494,6 +2565,7 @@
 			});
 
 			// ---- Output count change ----
+			$('#unmixOutputCount').off('change');
 			$('#unmixOutputCount').on('change', function () {
 				window._unmixOutputCount = parseInt($(this).val());
 				$('#unmixDimDisplay').text(window._unmixOutputCount);
@@ -2509,6 +2581,7 @@
 			});
 
 			// ---- Apply handler (click-to-engage toggle) ----
+			$('#unmixApply').off('click');
 			$('#unmixApply').on('click', function () {
 				var $status = $('#unmixStatus');
 				// Click while ENGAGED → disengage (read drawer, not a stale JS flag).
@@ -2616,6 +2689,16 @@
 				// mental model is "engaged = panel open + filter on".
 				_setLinearEngagedUI(true);
 				$('#unmixPanel').show();
+			});
+			// The drawer refuses a Linear engage whose shader program failed to build
+			// (updateUnmixConfig leaves _unmixEnabled false). The frozen handler above
+			// cannot see that, so this handler, registered after it, reverts the engaged UI.
+			$('#unmixApply').on('click', function () {
+				var d = viewer.drawer;
+				if (window._unmixingActive !== true || !d || typeof d.updateUnmixConfig !== 'function') return;
+				if (d._unmixEnabled === true) return;
+				_disengageLinear();
+				$('#unmixStatus').text('Linear unmixing unavailable: its GPU shader failed to build on this device').css('color', '#c45050');
 			});
 
 			// Clear handler removed — Reload button serves as the reset mechanism
@@ -2828,14 +2911,16 @@
 			window._picassoN = 4;            // default scaffold; overwritten by _setPicassoCurrentMp (dynamic N≤8)
 			window._picassoMaxN = 8;         // 2-RGBA-texel kernel cap (mirror Linear A/B); N>8 needs >2 texels
 			window._picassoK = 1;            // single-matrix (K=1) UI
-			var _picassoCurrentMp = null;    // { N, K, P: [Float32Array(16) × K], gamma, source, kind }
+			var _picassoCurrentMp = null;    // { N, K, P: [Float32Array(N*N) × K], gamma, source, kind, basis, channels, hpRoute? }
 			var _picassoIsDirty = false;
 			var _picassoLoadedOnce = false;
 
 			// Port of the PICASSO parseMpFile matrix parser.
-			// Enforces square N×N×K shape — rectangular matrices fail the per-row
-			// column-count check before the N gate, so a rectangular matrix is never
-			// accepted as PICASSO.
+			// Enforces square N×N×K shape: the header N gate (2..8) runs first, then
+			// every row must have exactly N columns, so a rectangular matrix is never
+			// accepted as PICASSO. Optional header key ch= records provenance (issue #26):
+			// ch=3,7,11,15 (1-based raw channels, strictly ascending, exactly N) → basis
+			// 'raw'; ch=linear → basis 'linear' (Linear Unmixing outputs); absent → 'unknown'.
 			function parseMpFile(text) {
 				var lines = text.split(/\r?\n/);
 				if (lines.length < 1) throw new Error('empty file');
@@ -2846,7 +2931,7 @@
 				var K = parseInt(hdrCore[2], 10);
 				if (!Number.isInteger(N) || N < 2 || N > 8) throw new Error('PICASSO N must be in 2..8; got ' + hdrCore[1]);
 				if (!Number.isInteger(K) || K < 1 || K > 10) throw new Error('PICASSO K must be in 1..10; got ' + hdrCore[2]);
-				var gamma, source, kind;
+				var gamma, source, kind, chVal, chCount = 0;
 				var tail = (hdrCore[3] || '').trim();
 				if (tail.length > 0) {
 					var toks0 = tail.split(/\s+/);
@@ -2864,6 +2949,29 @@
 						if (key === 'gamma') gamma = val;
 						else if (key === 'source') source = val;
 						else if (key === 'kind') kind = val;
+						else if (key === 'ch') { chCount++; chVal = val; }
+					}
+				}
+				// ch= provenance (issue #26). Validated, never sorted: reordering the list
+				// without permuting the matrix would change what the matrix means.
+				var basis = 'unknown', channels = null;
+				if (chCount > 1) throw new Error('ch= appears more than once in the header');
+				if (chCount === 1) {
+					if (chVal.toLowerCase() === 'linear') {
+						basis = 'linear';
+					} else {
+						var chToks = chVal.split(',');
+						channels = [];
+						for (var ci = 0; ci < chToks.length; ci++) {
+							if (!/^[1-9][0-9]?$/.test(chToks[ci])) throw new Error('ch= has a malformed channel "' + chToks[ci] + '"; expected 1-based channel numbers such as ch=3,7,11,15');
+							var chNum = parseInt(chToks[ci], 10);
+							if (chNum < 1 || chNum > 16) throw new Error('ch= channel ' + chNum + ' is out of range 1..16');
+							if (ci > 0 && chNum === channels[ci - 1] + 1) throw new Error('ch= lists channel ' + chNum + ' more than once');
+							if (ci > 0 && chNum < channels[ci - 1] + 1) throw new Error('ch= channels must be strictly ascending (' + chVal + ')');
+							channels.push(chNum - 1);
+						}
+						if (channels.length !== N) throw new Error('ch= lists ' + channels.length + ' channels but N=' + N);
+						basis = 'raw';
 					}
 				}
 				var blocks = [];
@@ -2902,7 +3010,7 @@
 					if (firstShape === null) firstShape = { rows: block.length, cols: blockCols };
 					P.push(flat);
 				}
-				return { N: N, K: K, gamma: gamma, source: source, kind: kind, P: P };
+				return { N: N, K: K, gamma: gamma, source: source, kind: kind, P: P, basis: basis, channels: channels };
 			}
 
 			function _buildPicassoTables(P, N, K) {
@@ -2922,7 +3030,7 @@
 						html += '<tr><th class="unmix-row-hdr">i=' + r + '</th>';
 						for (var c2 = 0; c2 < N; c2++) {
 							var v = P[k][r * N + c2];
-							var display = Math.abs(v) < 0.0005 ? '0' : v.toFixed(3);
+							var display = _picassoCellText(v);
 							html += '<td><input type="text" value="' + display + '" data-block="' + k + '" data-row="' + r + '" data-col="' + c2 + '"></td>';
 						}
 						html += '</tr>';
@@ -2941,6 +3049,12 @@
 				}
 			}
 
+			// A cell shows its coefficient at 3 dp; the model keeps full precision. Apply and
+			// Save read the table back, so a cell whose text is still the display of the
+			// stored value is left as stored (_readPicassoTablesIntoMp, _onPicassoCellBlur).
+			function _picassoCellText(v) {
+				return Math.abs(v) < 0.0005 ? '0' : v.toFixed(3);
+			}
 			function _onPicassoCellInput(e) {
 				var cleaned = e.target.value.replace(/[^0-9eE.\-]/g, '');
 				if (cleaned !== e.target.value) e.target.value = cleaned;
@@ -2960,6 +3074,11 @@
 				var k = parseInt(inp.dataset.block, 10);
 				var r = parseInt(inp.dataset.row, 10);
 				var c = parseInt(inp.dataset.col, 10);
+				if (_picassoCurrentMp && _picassoCurrentMp.P && _picassoCurrentMp.P[k]) {
+					// Left as focus showed it (6 dp): keep the stored value, no dirty mark.
+					var stored = _picassoCurrentMp.P[k][r * _picassoCurrentMp.N + c];
+					if (inp.value === stored.toFixed(6)) { inp.value = _picassoCellText(stored); return; }
+				}
 				var val = parseFloat(inp.value);
 				if (isNaN(val)) val = 0;
 				if (_picassoCurrentMp && _picassoCurrentMp.P && _picassoCurrentMp.P[k]) {
@@ -2969,7 +3088,7 @@
 						_markPicassoDirty();
 					}
 				}
-				inp.value = Math.abs(val) < 0.0005 ? '0' : val.toFixed(3);
+				inp.value = _picassoCellText(val);
 			}
 			function _onPicassoCellKeydown(e) {
 				var inp = e.target;
@@ -3000,6 +3119,8 @@
 					var r = parseInt(inp.dataset.row, 10);
 					var c = parseInt(inp.dataset.col, 10);
 					if (k < 0 || k >= K || r < 0 || r >= N || c < 0 || c >= N) continue;
+					// Untouched cell: its text is the rounded display of the stored value.
+					if (inp.value === _picassoCellText(_picassoCurrentMp.P[k][r * N + c])) continue;
 					var val = parseFloat(inp.value);
 					if (isNaN(val)) val = 0;
 					_picassoCurrentMp.P[k][r * N + c] = val;
@@ -3013,28 +3134,188 @@
 			}
 
 			function _setPicassoCurrentMp(mp) {
+				// L2 (issue #26): replacing the model while PICASSO is engaged disengages
+				// first; the new model needs a fresh Apply.
+				if (viewer.drawer && viewer.drawer._picassoActive === true) {
+					_disengagePicasso();
+				}
 				// Single-matrix (K=1): collapse any legacy multi-block load to its
 				// first block so the UI and apply path stay K=1.
 				if (mp.K !== 1) {
 					mp.K = 1;
 					mp.P = [mp.P[0]];
 				}
+				// Provenance (P1-P3). Generated: Route 2 → 'linear'; Route 1 → 'raw' bound to
+				// the request's enabledMask (window.__hpResultRun, set around the frozen
+				// handleResult). Parsed files keep their validated basis/channels.
+				if (mp.hpRoute === 'hyperpicasso') {
+					mp.basis = 'linear';
+					mp.channels = null;
+				} else if (mp.hpRoute === 'picasso') {
+					var run = window.__hpResultRun;
+					var reqCh = [];
+					if (run && run.mask) {
+						for (var mi = 0; mi < 16; mi++) if (run.mask[mi]) reqCh.push(mi);
+					}
+					mp.basis = (reqCh.length === mp.N) ? 'raw' : 'unknown';
+					mp.channels = (reqCh.length === mp.N) ? reqCh : null;
+				} else if (!(mp.basis === 'raw' && Array.isArray(mp.channels) && mp.channels.length === mp.N) && mp.basis !== 'linear') {
+					mp.basis = 'unknown';
+					mp.channels = null;
+				}
+				if (mp.basis === 'linear') mp.channels = null;
+				// A loaded ch=linear file is a Route-2 matrix too: the frozen Save handler keys
+				// its 'needs the Linear companion' prompt on hpRoute.
+				if (mp.basis === 'linear' && !mp.hpRoute) mp.hpRoute = 'hyperpicasso';
 				_picassoCurrentMp = mp;
 				window._picassoN = mp.N;
 				window._picassoK = 1;
 				_updatePicassoDimDisplay(mp.N, 1);
 				_buildPicassoTables(mp.P, mp.N, 1);
+				window._picassoRefreshChanWarn();
+			}
+
+			// ---- Channel binding, warning and Apply guard (issue #26, L20) ----
+			// Load generation (L1): every autoload / Reload / picker / Generate captures
+			// gen = ++window.__picassoLoadGen and drops its completion if a newer load or a
+			// successful engage (see _picassoCommitEngage) bumped it since. On window so a re-hook shares one counter.
+			window.__picassoLoadGen = window.__picassoLoadGen || 0;
+			var _picassoPendingBind = null;   // { mp, channels } from the guard; committed on engage
+			function _picassoMaskOf(idx) {
+				var m = 0;
+				for (var i = 0; i < idx.length; i++) m |= (1 << idx[i]);
+				return m;
+			}
+			// Visible labels for internal channel ids (P5); a slot with no selector item
+			// (an RGB alpha slot) is named as unavailable, never as i+1.
+			function _chList(idx) {
+				if (!idx.length) return 'none';
+				var vis = [], extra = [];
+				for (var i = 0; i < idx.length; i++) {
+					var el = document.querySelector('#csDropdownMenu .cs-dropdown-item[data-idx="' + idx[i] + '"]');
+					if (el) vis.push(+el.dataset.visIdx + 1);
+					else extra.push('slot ' + (idx[i] + 1) + ' (not available in this dataset)');
+				}
+				var parts = vis.length ? ['ch' + vis.join(', ')] : [];
+				return parts.concat(extra).join(', ');
+			}
+			// Set or basis mismatch between the loaded matrix and the live mode (P4).
+			// Count errors for an unbound matrix are NOT reported here (R3).
+			function _picassoChanCheck() {
+				var mp = _picassoCurrentMp, d = viewer && viewer.drawer;
+				if (!mp || !d || typeof d.getChannelConfig !== 'function') return '';
+				var linearOn = d._unmixEnabled === true;
+				if (mp.basis === 'linear' && !linearOn) return 'This matrix was made from Linear Unmixing outputs; turn Linear Unmixing on to apply it.';
+				if (mp.basis === 'raw' && linearOn) return 'This matrix was made from raw channels; turn Linear Unmixing off to apply it.';
+				if (mp.basis !== 'raw' || !Array.isArray(mp.channels) || linearOn) return '';
+				var now = _picassoEnabledIdx();
+				if (now.join(',') === mp.channels.join(',')) return '';
+				return 'Channels changed since this matrix was made (was ' + _chList(mp.channels) + '; now ' + _chList(now) + '). Regenerate, or re-select those channels.';
+			}
+			window._picassoRefreshChanWarn = function () {
+				var m = _picassoChanCheck();
+				$('#picassoChanWarn').text(m).prop('hidden', !m);
+			};
+			// Header tag for _serializePicassoMp (S2'): ' ch=3,7,11,15', ' ch=linear' or ''.
+			function _picassoChTag(mp) {
+				if (!mp) return '';
+				if (mp.basis === 'linear') return ' ch=linear';
+				if (mp.basis === 'raw' && Array.isArray(mp.channels) && mp.channels.length === mp.N) {
+					return ' ch=' + mp.channels.map(function (c) { return c + 1; }).join(',');
+				}
+				return '';
+			}
+			// Runs before the frozen Apply handler (bound just ahead of it). Refuses an
+			// engage that would apply the matrix to the wrong inputs; never refuses the
+			// click-to-disengage.
+			function _picassoApplyGuard(e) {
+				var d = viewer && viewer.drawer;
+				_picassoPendingBind = null;
+				if (!d || d._picassoActive === true || !_picassoCurrentMp) return;
+				// No PICASSO API (canvas fallback): let the frozen handler report it.
+				if (typeof d.getChannelConfig !== 'function' || typeof d.updatePicassoConfig !== 'function') return;
+				var mp = _picassoCurrentMp;
+				var $status = $('#picassoStatus');
+				var msg = _picassoChanCheck();
+				if (msg) {
+					e.stopImmediatePropagation();
+					e.preventDefault();
+					window._picassoRefreshChanWarn();
+					$status.text(msg.indexOf('Channels changed') === 0 ? 'Not applied: channels changed (see warning below)' : 'Not applied (see warning below)').css('color', '#c45050');
+					return;
+				}
+				if (d._unmixEnabled !== true && mp.basis !== 'raw') {
+					var now = _picassoEnabledIdx();
+					if (now.length !== mp.N) {
+						e.stopImmediatePropagation();
+						e.preventDefault();
+						$status.text('This ' + mp.N + '-channel matrix needs exactly ' + mp.N + ' enabled channels (now ' + now.length + '). Select ' + mp.N + ' channels, then Apply.').css('color', '#c45050');
+						return;
+					}
+					_picassoPendingBind = { mp: mp, channels: now };
+				}
+			}
+			// Called by _setPicassoEngagedUI with the drawer-truth engaged state.
+			window._picassoCommitEngage = function (on) {
+				var d = viewer && viewer.drawer;
+				var p = _picassoPendingBind;
+				_picassoPendingBind = null;
+				var mp = _picassoCurrentMp;
+				// A load started before this Apply can never land after it (L1).
+				if (on) window.__picassoLoadGen = (window.__picassoLoadGen || 0) + 1;
+				if (on && mp && p && p.mp === mp && mp.basis !== 'raw') {
+					mp.channels = p.channels.slice();
+					mp.basis = 'raw';
+				}
+				if (d) {
+					d._picassoBoundMask = (on && mp && mp.basis === 'raw' && Array.isArray(mp.channels) && d._unmixEnabled !== true)
+						? _picassoMaskOf(mp.channels) : null;
+				}
+				window._picassoRefreshChanWarn();
+			};
+			// E17: the drawer reports a PICASSO stage failure here (kind 'alloc' /
+			// 'unsupported' / 'kernel' / ...; never on context loss). Resource failures
+			// and an orphaned Mode-3 matrix end the engagement; a kernel failure keeps it
+			// (the drawer retries on its next draw) and only refreshes the lock.
+			if (viewer.drawer) {
+				viewer.drawer._onPicassoStateChange = function (kind) {
+					var d = viewer.drawer;
+					var fatal = (kind === 'alloc' || kind === 'unsupported' || kind === 'orphan');
+					if (d && d._picassoActive === true && !fatal) {
+						window._csRefreshLock();
+						return;
+					}
+					if (d && d._picassoActive === true) {
+						_disengagePicasso();
+					} else {
+						$('#unmixPanel').removeClass('cs-panel-disabled');
+						_setPicassoEngagedUI(false);
+					}
+					$('#picassoStatus').text('PICASSO turned off by the viewer (see console)').css('color', '#c45050');
+				};
 			}
 
 			function _initPicassoZeroTables() {
 				// N=4 default scaffold; single-matrix (K=1) UI.
 				var N = 4, K = 1;
 				var P = [new Float32Array(N * N)];
-				_picassoCurrentMp = { N: N, K: K, gamma: undefined, source: undefined, kind: undefined, P: P };
+				if (viewer.drawer && viewer.drawer._picassoActive === true) {
+					_disengagePicasso();
+				}
+				_picassoCurrentMp = { N: N, K: K, gamma: undefined, source: undefined, kind: undefined, P: P, basis: 'unknown', channels: null };
+				window._picassoN = N;
+				window._picassoK = K;
 				_updatePicassoDimDisplay(N, K);
 				_buildPicassoTables(P, N, K);
+				window._picassoRefreshChanWarn();
 			}
 
+			// Reload writes 'Reloading…' to #picassoStatus; every outcome of the load clears
+			// it (only that text, so a newer message is never wiped).
+			function _picassoSettleReloading() {
+				var $s = $('#picassoStatus');
+				if ($s.text() === 'Reloading\u2026') $s.text('').css('color', '#a09d95');
+			}
 			function _initPicassoPanel() {
 				_picassoIsDirty = false;
 				$('#picassoDirtyTag').removeClass('visible');
@@ -3042,14 +3323,18 @@
 				var fileUrl = picassoMatrixFileName;
 				if (!fileUrl) {
 					$('#autoLoadMsgPicasso').text('no default matrix configured — load via the file picker').css('color', '#a09d95');
+					_picassoSettleReloading();
 					return;
 				}
+				var gen = window.__picassoLoadGen = (window.__picassoLoadGen || 0) + 1;
 				fetch(fileUrl)
 					.then(function (resp) {
 						if (!resp.ok) throw new Error('not found');
 						return resp.text();
 					})
 					.then(function (text) {
+						if (gen !== window.__picassoLoadGen) { console.debug('[PICASSO] stale matrix load dropped'); return; }
+						_picassoSettleReloading();
 						if (_picassoIsDirty) return;
 						var mp;
 						try {
@@ -3067,7 +3352,8 @@
 						// Without this, defaultPicasso would toggle on with no matrices uploaded
 						// and the drawer would no-op with "no matrix loaded".
 						try {
-							if (viewer.drawer && typeof viewer.drawer.updatePicassoConfig === 'function') {
+							if (viewer.drawer && typeof viewer.drawer.updatePicassoConfig === 'function' &&
+								viewer.drawer._picassoActive !== true) {
 								viewer.drawer.updatePicassoConfig({ matrices: mp.P, N: mp.N, K: mp.K });
 								window._picassoMatricesUploaded = true;
 							}
@@ -3080,6 +3366,8 @@
 						}
 					})
 					.catch(function () {
+						if (gen !== window.__picassoLoadGen) { console.debug('[PICASSO] stale matrix load dropped'); return; }
+						_picassoSettleReloading();
 						_initPicassoZeroTables();
 						$('#autoLoadMsgPicasso').text(picassoMatrixFileName + ' not found — load via the file picker').css('color', '#a09d95');
 					});
@@ -3093,11 +3381,17 @@
 			$('#picassoToggle').off('change.hyperblend').on('change.hyperblend', function () {
 				if ($(this).is(':checked')) {
 					$('#picassoPanel').show();
+					window._picassoRefreshChanWarn();
 				} else {
 					_disengagePicasso();
 					$('#picassoPanel').hide();
 				}
 			});
+
+			// Apply guard (issue #26): bound before the frozen Apply handler so it runs
+			// first; the plain .off() keeps a re-hook from stacking an old handler ahead.
+			$('#picassoApply').off('click');
+			$('#picassoApply').on('click', _picassoApplyGuard);
 
 			// ---- Apply (click-to-engage toggle) ----
 			$('#picassoApply').on('click', function () {
@@ -3186,7 +3480,7 @@
 			// contains the original Clear body.
 
 			// ---- Reload handler — re-fetch matrix file from disk ----
-			$('#picassoReload').on('click', function () {
+			$('#picassoReload').off('click').on('click', function () {
 				_picassoIsDirty = false;
 				$('#picassoDirtyTag').removeClass('visible');
 				$('#picassoLoadedTag').hide();
@@ -3196,11 +3490,13 @@
 			});
 
 			// ---- Load .txt file picker (square N×N PICASSO M_p) ----
-			document.getElementById('picassoLoadFile').addEventListener('change', function (ev) {
+			$('#picassoLoadFile').off('change').on('change', function (ev) {
 				var f = ev.target.files && ev.target.files[0];
 				if (!f) return;
+				var gen = window.__picassoLoadGen = (window.__picassoLoadGen || 0) + 1;
 				var reader = new FileReader();
 				reader.onload = function () {
+					if (gen !== window.__picassoLoadGen) { console.debug('[PICASSO] stale matrix load dropped'); ev.target.value = ''; return; }
 					try {
 						var mp = parseMpFile(reader.result);
 						_setPicassoCurrentMp(mp);
@@ -3216,6 +3512,7 @@
 					ev.target.value = '';
 				};
 				reader.onerror = function () {
+					if (gen !== window.__picassoLoadGen) { ev.target.value = ''; return; }
 					$('#autoLoadMsgPicasso').text('Failed to read ' + f.name).css('color', '#c45050');
 					ev.target.value = '';
 				};
@@ -3235,6 +3532,7 @@
 				if (typeof mp.gamma !== 'undefined') hdr += ' gamma=' + mp.gamma;
 				if (typeof mp.source !== 'undefined') hdr += ' source=' + mp.source;
 				if (typeof mp.kind !== 'undefined') hdr += ' kind=' + mp.kind;
+				if (typeof _picassoChTag === 'function') hdr += _picassoChTag(mp);
 				var out = [hdr];
 				for (var k = 0; k < mp.K; k++) {
 					out.push('');  // blank line before each block
@@ -3273,6 +3571,8 @@
 				_downloadFallback(content, picassoMatrixFileName);
 			}
 
+			// Re-hook: drop the previous generation's Save handler before the frozen one.
+			$('#picassoSave').off('click');
 			$('#picassoSave').on('click', function () {
 				if (!_picassoCurrentMp) {
 					$('#picassoStatus').text('No matrix data to save').css('color', '#c45050');
@@ -3310,11 +3610,12 @@
 			// outer closure. Route is AUTO-DERIVED from the authoritative drawer
 			// unmix state (viewer.drawer._unmixEnabled) — there is no route toggle UI.
 			function _hpGenerate(route) {
-				// Same-origin base (both-files parity token).
+				// Same-origin base over http(s); file:// uses the default hyperpicasso-app address (both-files parity token).
 				var HP_SERVER = (window.__HP_SERVER_OVERRIDE || (location.protocol.indexOf('http') === 0 ? location.origin : 'http://127.0.0.1:8765'));
-				// In-browser Web Worker is the DEFAULT optimizer path (Flask server is the
-				// fallback). Module workers need an http(s) origin; file:// → false → the
-				// server fallback runs unconditionally. (both-files parity token)
+				// In-browser Web Worker is the DEFAULT optimizer path (the Flask server is an
+				// opt-in fallback). Module workers need an http(s) origin; file:// → false → the
+				// server fallback runs only when window.__HP_SERVER_OVERRIDE is set, else an
+				// honest banner shows. (both-files parity token)
 				var __HP_USE_WORKER = (typeof Worker !== 'undefined' && location.protocol.indexOf('http') === 0);
 				var $status = $('#picassoStatus');
 				// Status-band lamp helper (#picassoStatusBand): drives the idle/work/ok/err
@@ -3339,6 +3640,30 @@
 					}
 				}
 				payload.route = route;
+				// Run ownership (issue #26, G16). One run object per Generate. Only this run's
+				// own final outcome releases the channel-selector lock, and only while it is
+				// still the active run; events for a settled or superseded run are ignored.
+				// The run's channel set is the request payload's enabledMask, captured now.
+				var run = {
+					id: (window.__hpRunSeq = (window.__hpRunSeq || 0) + 1),
+					mask: (payload.enabledMask ? Array.prototype.slice.call(payload.enabledMask) : null),
+					route: route,
+					gen: (window.__picassoLoadGen = (window.__picassoLoadGen || 0) + 1),
+					settled: false
+				};
+				window.__hpActiveRun = run;
+				function _hpLive() { return !run.settled && window.__hpActiveRun === run; }
+				function _hpSettle(r, outcome) {
+					if (r.settled) return false;
+					r.settled = true;
+					r.outcome = outcome;
+					if (window.__hpActiveRun === r) {
+						window.__hpActiveRun = null;
+						if (typeof window._hpSetGenerating === 'function') window._hpSetGenerating(false);
+						else window._hpGenerating = false;
+					}
+					return true;
+				}
 				// Progress bar helpers (#hpProgressBar shown at start, hidden on result/error).
 				// The bar OWNS the live iteration display: its label reads "N / total · NN%"
 				// and a slim 10-segment pip strip lights one pip per optimizer iteration.
@@ -3413,7 +3738,7 @@
 					}
 				}
 				// Phase-3 downstream contract, factored UNCHANGED. Takes the {N,K,matrix,route}
-				// body and runs the N!=4 hard-stop, P-matrix fill, mp.hpRoute provenance,
+				// body and runs the 2..window._picassoMaxN range check, P-matrix fill, mp.hpRoute provenance,
 				// #picassoToggle sync, and status colors. Called from BOTH transports.
 				function handleResult(body) {
 					var N = body.N, matrix = body.matrix;
@@ -3440,19 +3765,83 @@
 					$status.text(msg).css('color', '#c45050');
 					_hpStatusBand('err');
 				}
+				// Final outcomes of this run (G16). The result body is validated before the
+				// success presentation; a result for a superseded load generation is dropped.
+				function _hpFinishResult(body) {
+					if (!_hpLive()) return;
+					_hpSettle(run, 'result');
+					var rN = body && body.N, rM = body && body.matrix;
+					var valid = Number.isInteger(rN) && !!rM && rM.length === rN;
+					for (var vr = 0; valid && vr < rN; vr++) {
+						if (!rM[vr] || rM[vr].length !== rN) { valid = false; break; }
+						for (var vc = 0; vc < rN; vc++) {
+							if (!Number.isFinite(rM[vr][vc])) { valid = false; break; }
+						}
+					}
+					if (!valid) {
+						_hpHideProgress();
+						_hpErrorStatus({ error: 'Optimizer returned an invalid matrix' });
+						return;
+					}
+					// Size check before the green 'done' bar: handleResult would reject it anyway.
+					var maxN = window._picassoMaxN || 8;
+					if (rN < 2 || rN > maxN) {
+						_hpHideProgress();
+						_hpErrorStatus({ error: 'Optimizer returned an N=' + rN + ' matrix; PICASSO supports N 2..' + maxN });
+						return;
+					}
+					if (run.gen !== window.__picassoLoadGen) {
+						_hpHideProgress();
+						_hpStatusBand('idle');
+						if (typeof console !== 'undefined' && console.debug) console.debug('[PICASSO] generated matrix dropped: a newer load or Apply superseded it');
+						return;
+					}
+					_hpDoneProgress();
+					window.__hpResultRun = run;
+					try { handleResult(body); } finally { window.__hpResultRun = null; }
+				}
+				function _hpFinishError(body) {
+					if (!_hpLive()) return;
+					_hpSettle(run, 'error');
+					_hpHideProgress();
+					_hpErrorStatus(body);
+				}
 				// Flask/stdlib server transport, factored VERBATIM out of the inline call
-				// site (zero logic change). Used as the fallback when the in-browser worker
-				// is unavailable (file://, no Worker, construction/load failure, watchdog).
+				// site (zero logic change). Used only when window.__HP_SERVER_OVERRIDE is set and
+				// the in-browser worker is unavailable (file://, no Worker, construction/load
+				// failure, watchdog); without the override an honest banner shows instead.
 				function _hpServerFallback(payload) {
+					// Idle timer: a server that stays silent (no SSE event, no JSON body) for
+					// HP_SERVER_IDLE_MS ends the run, so the Generate lock cannot stick.
+					var HP_SERVER_IDLE_MS = window.__HP_SERVER_IDLE_MS || 180000;
+					var ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+					var reader = null, idle = null;
+					function disarmIdle() { if (idle) { clearTimeout(idle); idle = null; } }
+					function armIdle() {
+						disarmIdle();
+						idle = setTimeout(function () {
+							idle = null;
+							if (reader) { try { var cp = reader.cancel(); if (cp && cp.catch) cp.catch(function () {}); } catch (e) { /* noop */ } }
+							if (ctl) { try { ctl.abort(); } catch (e) { /* noop */ } }
+							if (!_hpLive()) return;
+							_hpSettle(run, 'unreachable');
+							_hpHideProgress();
+							$status.text('Optimizer server stopped responding (no reply for ' + Math.round(HP_SERVER_IDLE_MS / 1000) + ' s)').css('color', '#c45050');
+							_hpStatusBand('err');
+						}, HP_SERVER_IDLE_MS);
+					}
+					armIdle();
 					fetch(HP_SERVER + '/picasso/generate', {
 						method: 'POST',
 						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify(payload)
+						body: JSON.stringify(payload),
+						signal: ctl ? ctl.signal : undefined
 					}).then(function (resp) {
+						armIdle();
 						var ctype = resp.headers.get('Content-Type') || '';
 						if (ctype.indexOf('text/event-stream') >= 0) {
 							// SSE transport (Flask app.py): stream progress + a single result/error.
-							var reader = resp.body.getReader();
+							reader = resp.body.getReader();
 							var decoder = new TextDecoder();
 							var buf = '';
 							function dispatch(evt) {
@@ -3464,22 +3853,21 @@
 									if (line.indexOf('event:') === 0) ev = line.slice(6).trim();
 									else if (line.indexOf('data:') === 0) dataLines.push(line.slice(5).trim());
 								}
-								if (ev === null) return;
+								if (ev === null || !_hpLive()) return;
 								var data = null;
 								try { data = JSON.parse(dataLines.join('\n')); } catch (e) { data = null; }
 								if (ev === 'progress') {
 									var pct = (data && typeof data.pct === 'number') ? data.pct : 0;
 									_hpSetProgress(pct);
 								} else if (ev === 'result') {
-									_hpDoneProgress();
-									if (data) handleResult(data);
+									_hpFinishResult(data);
 								} else if (ev === 'error') {
-									_hpHideProgress();
-									_hpErrorStatus(data);
+									_hpFinishError(data);
 								}
 							}
 							function pump() {
 								return reader.read().then(function (res) {
+									if (res.done) disarmIdle(); else armIdle();
 									if (res.done) {
 										// Flush any final buffered (complete) event at EOF.
 										buf += decoder.decode();
@@ -3487,6 +3875,8 @@
 										for (var t = 0; t < tail.length; t++) {
 											if (tail[t].trim() !== '') dispatch(tail[t]);
 										}
+										// A stream that ends with no result/error is a final outcome too.
+										_hpFinishError({ error: 'Optimizer stream ended without a result' });
 										return;
 									}
 									buf += decoder.decode(res.value, { stream: true });
@@ -3503,10 +3893,14 @@
 						}
 						// JSON transport (stdlib server.py fallback): one response body.
 						return resp.json().then(function (body) {
-							if (resp.ok) { _hpDoneProgress(); handleResult(body); }
-							else { _hpHideProgress(); _hpErrorStatus(body); }
+							disarmIdle();
+							if (resp.ok) { _hpFinishResult(body); }
+							else { _hpFinishError(body); }
 						});
 					}).catch(function () {
+						disarmIdle();
+						if (!_hpLive()) return;
+						_hpSettle(run, 'unreachable');
 						_hpHideProgress();
 						$status.text('Optimizer server not running — start hyperpicasso-app (see SERVER_README)').css('color', '#c45050');
 						_hpStatusBand('err');
@@ -3539,7 +3933,9 @@
 					// progress tick. A real FOV run takes ~7s/iter × 10 iters (~72s), which
 					// would trip a fixed 60s timer mid-run and drop the eventual result. The
 					// idle timer only fires when the worker goes SILENT for 45s (never loaded
-					// / hung), which is the genuine "worker unavailable" signal.
+					// / hung), which is the genuine "worker unavailable" signal. Inside a slow
+					// iteration the optimizer repeats its progress every 5 s (heartbeatMs in
+					// hyperpicasso.js), so one long iteration on a large view does not look silent.
 					var HP_WATCHDOG_IDLE_MS = 45000;
 					var watchdog;
 					function armWatchdog() {
@@ -3578,15 +3974,25 @@
 						cbs.onUnavailable();
 					};
 					armWatchdog();
-					worker.postMessage({
-						route: payload.route,
-						width: payload.width,
-						height: payload.height,
-						planeBuffers: planeBuffers,
-						enabledMask: payload.enabledMask,
-						unmixMatrix: payload.unmixMatrix,
-						numOutputs: payload.numOutputs
-					}, planeBuffers);
+					try {
+						worker.postMessage({
+							route: payload.route,
+							width: payload.width,
+							height: payload.height,
+							planeBuffers: planeBuffers,
+							enabledMask: payload.enabledMask,
+							unmixMatrix: payload.unmixMatrix,
+							numOutputs: payload.numOutputs
+						}, planeBuffers);
+					} catch (postErr) {
+						// A synchronous postMessage throw (e.g. DataCloneError) would leave the
+						// armed watchdog and the worker running for 45 s: end both here.
+						if (settled) return;
+						settled = true;
+						clearTimeout(watchdog);
+						try { worker.terminate(); } catch (e2) { /* noop */ }
+						cbs.onUnavailable();
+					}
 				}
 				// Reset status at request start so a stale 'Generated NxN' from a prior
 				// run cannot false-green the next request before this fetch resolves.
@@ -3594,37 +4000,53 @@
 				// FINDING 1: clear the prior run's .done state (green bar + lit/green pips)
 				// before showing the new run, else a rerun starts visibly stale-green.
 				_hpResetProgress();
+				if (typeof window._hpSetGenerating === 'function') window._hpSetGenerating(true);
+				else window._hpGenerating = true;
 				_hpStatusBand('work');
 				_hpSetProgress(0);
+				// Worker unavailable (construct throw, postMessage throw, onerror, idle watchdog).
+				// Handing the request to the opt-in server is NOT a final outcome (R4): the run
+				// stays owned and locked until the server's own result/error/EOF settles it.
+				function _hpWorkerUnavailable() {
+					if (!_hpLive() || run.workerDown) return;
+					run.workerDown = true;
+					// The in-browser worker is the default runtime; the Python/Flask
+					// server is opt-in only (window.__HP_SERVER_OVERRIDE). A genuine
+					// worker failure (idle timeout / onerror / no Worker) shows an honest
+					// banner — it does NOT silently fall through to a (likely absent) server.
+					if (window.__HP_SERVER_OVERRIDE) {
+						_hpServerFallback(payload);
+					} else {
+						_hpSettle(run, 'unavailable');
+						_hpHideProgress();
+						$status.text('In-browser optimizer unavailable (worker failed to run)').css('color', '#c45050');
+						_hpStatusBand('err');
+					}
+				}
 				if (__HP_USE_WORKER) {
-					_hpRunWorker(payload, {
-						onProgress: function (it, total) {
-							// The BAR owns the live iteration display: label reads "N / total · NN%"
-							// and the pip strip lights one pip per iteration. ~7s/iter × 10 ≈ 72s run —
-							// the bar (not #picassoStatus) signals a long-but-healthy run is not hung.
-							// #picassoStatus is reserved for the idle/success/unavailable banners.
-							_hpSetProgress(Math.round(it / total * 100), it, total);
-						},
-						onResult: function (body) { _hpDoneProgress(); handleResult(body); },
-						onError: function (body) { _hpHideProgress(); _hpErrorStatus(body); },
-						onUnavailable: function () {
-							// The in-browser worker is the default runtime; the Python/Flask
-							// server is opt-in only (window.__HP_SERVER_OVERRIDE). A genuine
-							// worker failure (idle timeout / onerror / no Worker) shows an honest
-							// banner — it does NOT silently fall through to a (likely absent) server.
-							if (window.__HP_SERVER_OVERRIDE) {
-								_hpServerFallback(payload);
-							} else {
-								_hpHideProgress();
-								$status.text('In-browser optimizer unavailable (worker failed to run)').css('color', '#c45050');
-								_hpStatusBand('err');
-							}
-						}
-					});
+					try {
+						_hpRunWorker(payload, {
+							onProgress: function (it, total) {
+								if (!_hpLive()) return;
+								// The BAR owns the live iteration display: label reads "N / total · NN%"
+								// and the pip strip lights one pip per iteration. ~7s/iter × 10 ≈ 72s run —
+								// the bar (not #picassoStatus) signals a long-but-healthy run is not hung.
+								// #picassoStatus is reserved for the idle/success/unavailable banners.
+								_hpSetProgress(Math.round(it / total * 100), it, total);
+							},
+							onResult: function (body) { _hpFinishResult(body); },
+							onError: function (body) { _hpFinishError(body); },
+							onUnavailable: _hpWorkerUnavailable
+						});
+					} catch (workerErr) {
+						// Synchronous throw (e.g. postMessage DataCloneError) is a worker failure.
+						_hpWorkerUnavailable();
+					}
 				} else {
 					if (window.__HP_SERVER_OVERRIDE) {
 						_hpServerFallback(payload);
 					} else {
+						_hpSettle(run, 'unavailable');
 						_hpHideProgress();
 						$status.text('In-browser optimizer unavailable (Web Worker not supported on this page)').css('color', '#c45050');
 						_hpStatusBand('err');
@@ -3632,6 +4054,8 @@
 				}
 			}
 			$('#hpExtractBtn').off('click').on('click', function () {
+				// One Generate at a time: the run owns the channel-selector lock.
+				if (window._hpGenerating === true) return;
 				window.__hpExtract = undefined;
 				_hpExtractFOV();
 				if (window.__hpExtract === undefined) return;
@@ -3977,7 +4401,7 @@
 					var $item = $(this);
 					if ($item.hasClass('checked')) {
 						// Trigger click twice: uncheck then re-check to rebuild the control row
-						$item.removeClass('checked').trigger('click');
+						_csInternalClick($item.removeClass('checked'));
 					}
 				});
 				// Push raw channel config back to drawer
@@ -4040,7 +4464,8 @@
 
 		/**
 		 * Update OSD layer opacities based on which channels are enabled.
-		 * Layers with at least one active channel get opacity 1.0, others 0.
+		 * Layers with at least one active channel get opacity 1.0, others 0. While Linear
+		 * unmixing is engaged every layer gets 1.0 (the matrix reads all 16 raw inputs).
 		 */
 		function _updateOSDLayerVisibility() {
 			if (!allLayers || (typeof currentZIndex === 'undefined') || !allLayers[currentZIndex]) return;
@@ -4068,7 +4493,7 @@
 		}
 
 		/**
-		 * Read current channel H/S/V/Gain/Enabled values from the filter bundle's
+		 * Read current channel Enabled/Hue/Gain values from the filter bundle's
 		 * DOM spinners and push them to the WebGL drawer.
 		 *
 		 * The filter bundle creates jQuery UI spinners inside <span> elements with
@@ -4102,6 +4527,8 @@
 			}
 
 			viewer.drawer.updateChannelConfig(config);
+			// A selector change can (un)match the loaded PICASSO matrix (issue #26).
+			if (typeof window._picassoRefreshChanWarn === 'function') window._picassoRefreshChanWarn();
 		}
 
 		/**

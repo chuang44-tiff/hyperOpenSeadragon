@@ -11,7 +11,8 @@
 //
 // Contract:
 //   generateUnmixMatrix(fov, opts) -> { M: Float64Array(C*C) row-major, iters,
-//                                       converged, changeHistory: number[] }
+//                                       converged, changeHistory: number[],
+//                                       firstP }
 //     fov  : { data: Float64Array|number[]  (channels-last flat, idx=(y*W+x)*C+c),
 //              H, W, C }
 //     opts : { gstep, iterLimit, bins, tile, tileSelectRatio, alphaMin, alphaMax,
@@ -227,6 +228,11 @@ export function generateUnmixMatrix(fov, opts = {}) {
     const acceptMargin = opts.acceptMargin ?? 0.0;
     const reselectTiles = opts.reselectTiles ?? true;
     const onProgress = opts.onProgress || null;
+    // Heartbeat: inside a slow iteration onProgress is called again with the same
+    // (it, total) at most once per heartbeatMs, so a caller with an idle watchdog
+    // (the host's 45 s worker watchdog) can tell a slow iteration from a hung run.
+    const heartbeatMs = opts.heartbeatMs ?? 5000;
+    let lastBeat = Date.now();
     if (tile < 3) throw new Error('tile must be >= 3; got ' + tile);
 
     const N = H * W;
@@ -256,7 +262,7 @@ export function generateUnmixMatrix(fov, opts = {}) {
 
     for (let it = 1; it <= iterLimit; it++) {
         iters = it;
-        if (onProgress) onProgress(it, iterLimit);
+        if (onProgress) { onProgress(it, iterLimit); lastBeat = Date.now(); }
         const P = new Float64Array(C * C); for (let i = 0; i < C; i++) P[i * C + i] = 1;
 
         for (let i = 0; i < C; i++) {
@@ -275,6 +281,10 @@ export function generateUnmixMatrix(fov, opts = {}) {
                     if (!(alpha > 1e-6 && objective(alpha) < mi0 * (1.0 - acceptMargin))) alpha = 0.0;
                 }
                 P[i * C + j] = -gstep * alpha;
+                if (onProgress && Date.now() - lastBeat >= heartbeatMs) {
+                    lastBeat = Date.now();
+                    onProgress(it, iterLimit);
+                }
             }
         }
         if (it === 1) firstP = Float64Array.from(P);   // capture before composition (iter-1 gate)
@@ -322,7 +332,8 @@ export function _roundHalfEven(x) {
 }
 
 // Route 1 ('picasso'): channels-last stack of the ENABLED raw planes (0..255 floats).
-// planes: array of 16 typed arrays (H*W uint8 each, row-major). N = enabled count.
+// planes: array of 16 typed arrays (H*W uint8 each, row-major). C = enabled count,
+// N = W*H pixels.
 export function buildRoute1Stack(planes, W, H, enabledMask) {
     const enabled = [];
     for (let i = 0; i < 16; i++) if (enabledMask[i]) enabled.push(i);
@@ -334,7 +345,7 @@ export function buildRoute1Stack(planes, W, H, enabledMask) {
 
 // Route 2 ('hyperpicasso'): apply the linear-unmix matrix then the uint8-FBO contract.
 // lin = (raw/255) @ M_unmix[:, :numOutputs] (M_unmix is 16x8 ROW-MAJOR); clip [0,1];
-// quantize round(lin*255)/255 (banker's). N = numOutputs. (np.flipud is dropped — the
+// quantize round(lin*255)/255 (banker's). C = numOutputs, N = W*H pixels. (np.flipud is dropped — the
 // optimizer is flip-invariant; documented in _core.py.)
 export function buildRoute2Stack(planes, W, H, unmixMatrix, numOutputs) {
     const N = W * H, C = numOutputs;

@@ -610,6 +610,25 @@ li {
     color: white;
 }
 
+/* Selector lock (issue #26): shown while PICASSO is engaged or a Generate runs.
+   Presentation only; the click guards read live state. No pointer-events: none,
+   so the title tooltip still explains the lock. #channelSelector prefix so these
+   beat the base item / Clear All rules (cursor, hover background). */
+#channelSelector #csDropdownMenu .cs-dropdown-item[aria-disabled="true"],
+#channelSelector .cs-footer #csBtnClear[aria-disabled="true"] {
+    opacity: .45;
+    cursor: not-allowed;
+}
+
+#channelSelector #csDropdownMenu .cs-dropdown-item[aria-disabled="true"]:hover {
+    background: none;
+}
+
+#channelSelector .cs-footer #csBtnClear[aria-disabled="true"]:hover {
+    background: none;
+    color: #3a6270;
+}
+
 /* ── Post-Processing Section (unified instrument-panel look) ── */
 
 #postProcessSection {
@@ -1435,6 +1454,18 @@ li {
     padding: 0 14px 6px;
     align-items: center;
     flex-wrap: wrap;
+}
+
+/* PICASSO channel-mismatch warning (issue #26), below the Apply button row. */
+.pp-chan-warn {
+    color: #b5651d;
+    font: 11px 'JetBrains Mono', monospace;
+    margin: 4px 0 0;
+    padding: 0 14px 6px;
+}
+
+.pp-chan-warn[hidden] {
+    display: none;
 }
 #picassoPanel .unmix-editor-zone {
     border-top: 1px solid #c8c5bc;

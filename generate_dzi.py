@@ -136,7 +136,7 @@ def load_channel(path, force_8bit=True):
               f"using band 0 only")
         image = image[0]
 
-    # Convert 16-bit to 8-bit
+    # Convert any non-8-bit format to 8-bit (see to_8bit)
     if force_8bit and image.format != "uchar":
         if image.format == "ushort":
             print(f"  Converting 16-bit -> 8-bit: {os.path.basename(path)}")
@@ -202,7 +202,7 @@ def load_rgb_tile_source(path, pack_mode, force_8bit=True):
     basename = os.path.basename(path)
     target_bands = PACK_MODES[pack_mode]["channels_per_tile"]
 
-    # Convert 16-bit to 8-bit
+    # Convert any non-8-bit format to 8-bit (see to_8bit)
     if force_8bit and image.format != "uchar":
         if image.format == "ushort":
             print(f"  Converting 16-bit -> 8-bit: {basename}")
@@ -477,7 +477,7 @@ def main():
     parser.add_argument(
         "--no-convert",
         action="store_true",
-        help="Skip auto 16-bit to 8-bit conversion.",
+        help="Skip the automatic conversion of non-8-bit input (16-bit, float, ...) to 8-bit.",
     )
 
     args = parser.parse_args()
